@@ -67,15 +67,16 @@ namespace HUD
         BoolSet originalEffectPlay=nullptr;
         AddOptionFn originalDialogAdd=nullptr,originalPickupAdd=nullptr;
         PrefabFn originalPrefabInstance=nullptr;
-        struct VisualEvent {int id;void* token;UI::Preset preset;const char* type=nullptr;bool subtree=false,gameObject=false;};
+        struct VisualEvent {int id;void* token;UI::Preset preset;const char* type=nullptr;bool subtree=false,gameObject=false,playback=false;};
         struct QuestProbe {int object=0,transform=0;void* token=nullptr;};
         struct QuestProbeResult {QuestProbe probe;int source=0;void* sourceToken=nullptr;};
-        constexpr size_t VisualEventLimit=2048,QuestProbeBudget=4;
+        constexpr size_t VisualEventBudget=512,QuestProbeBudget=4;
         std::deque<QuestProbe> pendingQuestProbes;
         std::unordered_map<int,void*> queuedQuestProbes;
         std::array<QuestProbeResult,4096> checkedQuestProbes{};
         std::mutex visualMutex;
-        std::vector<VisualEvent> visualEvents;
+        std::unordered_map<int,VisualEvent> visualEvents;
+        std::deque<int> visualOrder,typedVisualOrder;
         std::atomic<bool> watchVisuals{false},haveVisualEvents{false};
         std::atomic<int> pendingPage{0};
         std::atomic<unsigned> commands{0};
@@ -105,9 +106,21 @@ namespace HUD
             void* token=nullptr;void* graphicToken=nullptr;void* smoothMaskToken=nullptr;void* rectMaskToken=nullptr;void* layoutSourceToken=nullptr;
         };
         std::unordered_map<int,Record> records;
-        std::unordered_map<int,void*> resolved;
-        std::unordered_map<int,int> parents;
-        std::unordered_map<int,bool> activeCache;
+        uint64_t frameGeneration=1;
+        template<class T> struct FrameCache
+        {
+            struct Entry {uint64_t generation=0;int id=0;T value{};};
+            std::array<Entry,4096> entries{};
+            const T* Find(int id)const
+            {
+                const auto& entry=entries[static_cast<unsigned>(id)%entries.size()];
+                return entry.generation==frameGeneration && entry.id==id?&entry.value:nullptr;
+            }
+            void Store(int id,T value){entries[static_cast<unsigned>(id)%entries.size()]={frameGeneration,id,value};}
+        };
+        FrameCache<void*> resolved;
+        FrameCache<int> parents;
+        FrameCache<bool> activeCache;
         std::unordered_map<int,Matrix> matrices;
         std::unordered_map<int,Record*> layoutByTransform;
         std::unordered_set<int> invalidMatrices;
@@ -115,13 +128,17 @@ namespace HUD
         struct Node
         {
             int transform=0,object=0,graphic=0,children=-1;
+            void* transformToken=nullptr;
             std::vector<int> childIds;
             void* graphicToken=nullptr;
+            void* canvasToken=nullptr;
+            void* smoothMaskToken=nullptr;
+            void* rectMaskToken=nullptr;
+            bool hintsOnly=false,hasRenderer=false;
             std::string path;
             Match match;
             KeyHintState keyHint;
             std::vector<std::pair<int,int>> chain;
-            bool forbidden=false;
         };
         struct UnitBinding {int transform=0,button=0;bool rect=false;void* token=nullptr;void* buttonToken=nullptr;};
         std::unordered_map<int,Node> nodes;
@@ -129,6 +146,11 @@ namespace HUD
         std::vector<bool> boundFields;
         std::unordered_map<std::string,UnitBinding> unitBindings;
         std::unordered_set<int> visibilityDirty,layoutDirty,added;
+        std::unordered_set<int> hiddenDrawings;
+        bool partialHintDiscovery=false;
+        size_t nextNodeSweep=512,nextRecordSweep=512;
+        constexpr size_t NodeLimit=8192,RecordLimit=4096;
+        uint64_t lastSweep=0;
         std::unordered_set<int> changedLayouts;
         void* rootToken=nullptr;
         void* pageToken=nullptr;
@@ -137,17 +159,26 @@ namespace HUD
 
         int Id(void* object){return object?api.id(object,nullptr):0;}
         void* Resolve(int id)
-        {if(!id)return nullptr;auto it=resolved.find(id);if(it!=resolved.end())return it->second;auto* object=api.resolve(id,nullptr);resolved.emplace(id,object);return object;}
-        void ClearFrame(){resolved.clear();parents.clear();activeCache.clear();matrices.clear();invalidMatrices.clear();layoutByTransform.clear();}
+        {
+            if(!id)return nullptr;
+            if(const auto* cached=resolved.Find(id))return *cached;
+            auto* object=api.resolve(id,nullptr);resolved.Store(id,object);return object;
+        }
+        void ClearFrame(){++frameGeneration;matrices.clear();invalidMatrices.clear();layoutByTransform.clear();}
         int Parent(int transform)
-        {auto it=parents.find(transform);if(it!=parents.end())return it->second;auto* p=Resolve(transform);const int parent=p?Id(api.parent(p,nullptr)):0;parents[transform]=parent;return parent;}
+        {
+            if(const auto* cached=parents.Find(transform))return *cached;
+            auto* t=Resolve(transform);auto* p=t?api.parent(t,nullptr):nullptr;const int parent=Id(p);
+            if(parent)resolved.Store(parent,p);
+            parents.Store(transform,parent);return parent;
+        }
         bool Active(int transform,int depth=0)
         {
             if(!transform)return true;if(depth>48)return false;
-            auto it=activeCache.find(transform);if(it!=activeCache.end())return it->second;
+            if(const auto* cached=activeCache.Find(transform))return *cached;
             auto* t=Resolve(transform);auto* object=t?api.owner(t,nullptr):nullptr;
             const bool active=object && api.active(object,nullptr) && Active(Parent(transform),depth+1);
-            activeCache[transform]=active;return active;
+            activeCache.Store(transform,active);return active;
         }
         void* Component(void* object,const char* type)
         {if(!object)return nullptr;auto* text=api.stringNew(type);return text?api.component(object,text,nullptr):nullptr;}
@@ -272,7 +303,7 @@ namespace HUD
                 record.layout={};
             }
         }
-        void RestoreAll(){for(auto& pair:records)Guard([&]{Restore(pair.second);});RefreshMasks();}
+        void RestoreAll(){hiddenDrawings.clear();for(auto& pair:records)Guard([&]{Restore(pair.second);});RefreshMasks();}
         void RestoreLayout(Record& record)
         {auto layoutOnly=record;layoutOnly.alphaChanged=layoutOnly.rendererChanged=false;Restore(layoutOnly);record.layout=layoutOnly.layout;}
         bool Demand()
@@ -291,6 +322,7 @@ namespace HUD
                 (settings->marginTop && (region.edges&Top)) || (settings->marginBottom && (region.edges&Bottom)))return true;
             if(effectiveMask&(uint32_t{1}<<region.preset))return true;
             if((effectiveMask&KeyHintsMask) && ((uint32_t{1}<<region.preset)&KeyHintAreas))return true;
+            if(settings->hiddenPaths.empty())return false;
             const auto absolute=std::string(UI::MainPagePath)+"/"+region.path;
             for(const auto& path:settings->hiddenPaths)if(Within(path,absolute) || Within(absolute,path))return true;
             return false;
@@ -308,6 +340,7 @@ namespace HUD
         void ResetCache()
         {
             RestoreAll();layoutIds.clear();layoutPaths.clear();records.clear();nodes.clear();covered.clear();attempted.clear();unitBindings.clear();
+            hiddenDrawings.clear();partialHintDiscovery=false;nextNodeSweep=nextRecordSweep=512;
             pendingQuestProbes.clear();queuedQuestProbes.clear();checkedQuestProbes.fill({});
             regions.clear();boundFields.clear();visibilityDirty.clear();layoutDirty.clear();added.clear();ClearFrame();
         }
@@ -327,6 +360,14 @@ namespace HUD
         }
         bool KnownRegionSource(int id,void* token,UI::Preset preset)
         {return std::any_of(regions.begin(),regions.end(),[&](const Region& r){return r.source==id && r.sourceToken==token && r.preset==preset;});}
+        void InvalidateCoverage(const std::string& path)
+        {
+            auto invalidate=[&](auto& paths){
+                for(auto it=paths.begin();it!=paths.end();)
+                    if(Within(path,*it) || Within(*it,path))it=paths.erase(it);else ++it;
+            };
+            invalidate(covered);invalidate(attempted);
+        }
         void ReclassifyCachedRegions(const std::string* branch=nullptr)
         {
             const auto reclassify=[](const std::string& path,uint32_t presets)
@@ -382,6 +423,7 @@ namespace HUD
                 if(regions.size()>=256)return false;
                 regions.push_back(std::move(region));
                 ReclassifyCachedRegions(&regions.back().path);
+                if(partialHintDiscovery && RegionNeeded(regions.back()))InvalidateCoverage(regions.back().path);
             }
             return true;
         }
@@ -405,13 +447,105 @@ namespace HUD
                 const auto path=Path(transform,rootTransform);if(!ValidRegion(path,binding.preset))continue;
                 boundFields[i]=true;
                 if(std::none_of(regions.begin(),regions.end(),[&](const Region& r){return r.path==path && r.preset==binding.preset;}))
-                {regions.push_back({path,binding.preset,Edges(binding.preset)});changed=true;}
+                {
+                    regions.push_back({path,binding.preset,Edges(binding.preset)});changed=true;
+                    if(partialHintDiscovery && RegionNeeded(regions.back()))InvalidateCoverage(path);
+                }
             }
             if(changed)ReclassifyCachedRegions();
         }
         bool Covered(const std::string& path)
         {return std::any_of(covered.begin(),covered.end(),[&](const std::string& parent){return Within(path,parent);});}
-        void DiscoverRegion(const Region& region,bool refresh=false,bool descendants=true,void* knownTransform=nullptr)
+        void PruneDrawingCache();
+        void PruneLayoutCache();
+        void ReclaimOnGrowth()
+        {
+            if(lastSweep==frameGeneration || (nodes.size()<nextNodeSweep && records.size()<nextRecordSweep))return;
+            lastSweep=frameGeneration;PruneDrawingCache();PruneLayoutCache();
+        }
+        void DiscoverDrawings(Node& cached,void* object,void* transform,int anchorId,int anchorTransformId,const std::string& scopePath)
+        {
+            const int transformId=cached.transform;
+            auto* graphic=Component(object,"Graphic");auto* canvas=graphic?Component(object,"CanvasRenderer"):nullptr;
+            cached.graphic=Id(graphic);cached.graphicToken=graphic;cached.canvasToken=canvas;
+            auto* smoothMask=Component(object,"SmoothMask");
+            auto* rectMask=Component(object,"RectMask2D");
+            cached.smoothMaskToken=smoothMask;cached.rectMaskToken=rectMask;
+            bool expected=false;if(graphic)for(const char* type:{"Image","RawImage","Text","SimpleText"})if(Component(object,type)){expected=true;break;}
+            struct Drawing {void* component;const char* kind;bool renderer=false,layoutOnly=false;};
+            std::vector<Drawing> drawings;
+            if(expected && canvas)drawings.push_back({canvas,"CanvasRenderer"});
+            // Every approved HUD region owns its descendant drawing
+            // components. Renderer covers particles, meshes, trails and
+            // lines without region-specific names or MonoUIEffect checks.
+            if(auto* renderer=Component(object,"Renderer"))
+            {
+                drawings.push_back({renderer,"Renderer",true});
+                // Preserve multiple drawing components on the same object.
+                for(const char* type:{"ParticleSystemRenderer","MeshRenderer","SkinnedMeshRenderer","TrailRenderer","LineRenderer","SpriteRenderer","BillboardRenderer","GPUParticleSystemRenderer"})if(auto* extra=Component(object,type))
+                    if(std::none_of(drawings.begin(),drawings.end(),[&](const Drawing& d){return d.component==extra;}))
+                        drawings.push_back({extra,type,true});
+            }
+            else if(auto* particles=Component(object,"ParticleSystemRenderer"))
+                drawings.push_back({particles,"ParticleSystemRenderer",true});
+            cached.hasRenderer=std::any_of(drawings.begin(),drawings.end(),[](const Drawing& d){return d.renderer;});
+            // Non-drawing masks are cached for parameter refresh only.
+            if(drawings.empty() && smoothMask)drawings.push_back({smoothMask,"SmoothMask",false,true});
+            if(drawings.empty() && rectMask)drawings.push_back({rectMask,"RectMask2D",false,true});
+            for(const auto& drawing:drawings)
+            {
+                auto* component=drawing.component;
+                const int id=Id(component);auto old=records.find(id);
+                if(old==records.end() && records.size()>=RecordLimit)
+                {
+                    ReclaimOnGrowth();
+                    if(records.size()>=RecordLimit)continue;
+                }
+                if(old==records.end() || old->second.token!=component || old->second.object!=cached.object || old->second.path!=cached.path ||
+                    old->second.chain!=cached.chain || old->second.graphicToken!=graphic)
+                {
+                    if(old!=records.end())Restore(old->second);
+                    Record r;r.id=id;r.object=cached.object;r.transform=transformId;r.graphic=Id(graphic);r.graphicToken=graphic;
+                    r.anchor=anchorId;r.anchorTransform=anchorTransformId;r.path=cached.path;r.scopePath=scopePath;r.kind=drawing.kind;r.match=cached.match;
+                    r.renderer=drawing.renderer;r.token=component;r.chain=cached.chain;r.layoutOnly=drawing.layoutOnly;
+                    r.smoothMask=Id(smoothMask);r.smoothMaskToken=smoothMask;
+                    r.rectMask=Id(rectMask);r.rectMaskToken=rectMask;
+                    records[id]=std::move(r);added.insert(id);
+                }
+                else
+                {
+                    auto& r=old->second;
+                    if(r.match.presets!=cached.match.presets){r.match=cached.match;added.insert(id);}
+                    if(r.smoothMaskToken!=smoothMask || r.rectMaskToken!=rectMask)
+                    {
+                        r.smoothMask=Id(smoothMask);r.smoothMaskToken=smoothMask;
+                        r.rectMask=Id(rectMask);r.rectMaskToken=rectMask;
+                    }
+                }
+            }
+            // Keep each complete row together. The enclosing container is
+            // animated independently, so it must retain its native position.
+            const std::string teamContent="GrpMainPage/TeamBtnContainer/Content";
+            if(Within(cached.path,teamContent) && cached.path.size()>teamContent.size() &&
+                cached.path.find('/',teamContent.size()+1)==std::string::npos && records.size()<RecordLimit &&
+                !records.count(transformId) && Component(object,"RectTransform"))
+            {
+                Record r;r.id=transformId;r.object=cached.object;r.transform=transformId;r.token=transform;
+                r.anchor=rootId;r.anchorTransform=rootTransformId;r.path=cached.path;r.kind="HUDLayout";
+                r.match=cached.match;r.match.unit=cached.path;r.chain=cached.chain;r.layoutOnly=r.layoutRoot=r.marginRoot=r.rect=r.rectKnown=true;
+                records.emplace(transformId,std::move(r));added.insert(transformId);layoutIds.push_back(transformId);layoutPaths.emplace(cached.path,transformId);
+            }
+        }
+        // A play notification can arrive without a mount, even after a nested child or
+        // component was replaced. Reuse classifications, but check live drawing identities.
+        bool SamePlaybackDrawings(const Node& node,void* object)
+        {
+            if(node.hasRenderer || Component(object,"Renderer") || Component(object,"ParticleSystemRenderer"))return false;
+            auto* graphic=Component(object,"Graphic");
+            return graphic==node.graphicToken && (!graphic || Component(object,"CanvasRenderer")==node.canvasToken) &&
+                Component(object,"SmoothMask")==node.smoothMaskToken && Component(object,"RectMask2D")==node.rectMaskToken;
+        }
+        void DiscoverRegion(const Region& region,bool refresh=false,bool descendants=true,void* knownTransform=nullptr,bool playback=false)
         {
             const Region* scope=nullptr;
             for(const auto& candidate:regions)if(candidate.transform && Within(region.path,candidate.path)){scope=&candidate;break;}
@@ -425,89 +559,79 @@ namespace HUD
             if(!transform)return;
             struct Item{void* transform;std::string path;unsigned depth;};
             std::vector<Item> work{{transform,region.path,0}};std::unordered_set<int> visited;
-            while(!work.empty() && nodes.size()<8192 && records.size()<4096)
+            bool complete=true;
+            while(!work.empty() && visited.size()<NodeLimit)
             {
                 auto item=std::move(work.back());work.pop_back();const int transformId=Id(item.transform);
                 if(!transformId || !visited.insert(transformId).second || (!refresh && Covered(item.path)))continue;
                 auto* object=api.owner(item.transform,nullptr);if(!object)continue;
-                Node node;node.transform=transformId;node.object=Id(object);node.path=item.path;node.forbidden=Forbidden(item.path);
-                node.match=Classify(item.path,regions);
-                int current=transformId;
-                for(unsigned depth=0;current && current!=anchorTransformId && depth<48;++depth)
-                {const int parent=Parent(current);node.chain.push_back({current,parent});current=parent;}
-                if(current!=anchorTransformId)continue;
+                const int objectId=Id(object);
+                if(!nodes.count(transformId))
+                {
+                    ReclaimOnGrowth();
+                    if(nodes.size()>=NodeLimit){complete=false;continue;}
+                }
+                auto previous=nodes.find(transformId);
+                const bool hadDrawings=previous!=nodes.end() && !previous->second.hintsOnly;
+                const bool sameNode=playback && previous!=nodes.end() && previous->second.transformToken==item.transform && previous->second.object==objectId &&
+                    previous->second.path==item.path && !previous->second.chain.empty() &&
+                    previous->second.chain.back().second==anchorTransformId &&
+                    std::all_of(previous->second.chain.begin(),previous->second.chain.end(),
+                        [](const auto& edge){return Parent(edge.first)==edge.second;});
+                Node fresh;
+                Node& node=sameNode?previous->second:fresh;
+                bool reuse=sameNode;
+                if(!sameNode)
+                {
+                    node.transform=transformId;node.transformToken=item.transform;node.object=objectId;node.path=item.path;
+                    node.match=Classify(item.path,regions);
+                    int current=transformId;
+                    for(unsigned depth=0;current && current!=anchorTransformId && depth<48;++depth)
+                    {const int parent=Parent(current);node.chain.push_back({current,parent});current=parent;}
+                    if(current!=anchorTransformId)continue;
+                }
                 if(node.match.presets&KeyHintAreas)
                 {
                     const auto area=(node.match.presets&(uint32_t{1}<<UI::Team))?TeamHudPath:SkillHudPath;
-                    node.keyHint=FindKeyHint(transformId,item.path,area);
-                    if(node.keyHint.isHint)node.match.presets|=KeyHintsMask;
+                    const auto hint=FindKeyHint(transformId,item.path,area);
+                    reuse=reuse && hint.isHint==node.keyHint.isHint;
+                    node.keyHint=hint;
+                    node.match.presets=(node.match.presets&~KeyHintsMask)|(hint.isHint?KeyHintsMask:0);
                 }
-                nodes[transformId]=std::move(node);const auto& cached=nodes.at(transformId);
-                if(cached.forbidden || !cached.match.presets)continue;
-                auto* graphic=Component(object,"Graphic");auto* canvas=graphic?Component(object,"CanvasRenderer"):nullptr;
-                nodes[transformId].graphic=Id(graphic);nodes[transformId].graphicToken=graphic;
-                auto* smoothMask=Component(object,"SmoothMask");
-                auto* rectMask=Component(object,"RectMask2D");
-                bool expected=false;if(graphic)for(const char* type:{"Image","RawImage","Text","SimpleText"})if(Component(object,type)){expected=true;break;}
-                struct Drawing {void* component;const char* kind;bool renderer=false,layoutOnly=false;};
-                std::vector<Drawing> drawings;
-                if(expected && canvas)drawings.push_back({canvas,"CanvasRenderer"});
-                // Every approved HUD region owns its descendant drawing
-                // components. Renderer covers particles, meshes, trails and
-                // lines without region-specific names or MonoUIEffect checks.
-                if(auto* renderer=Component(object,"Renderer"))
+                Node& cached=sameNode?node:(nodes[transformId]=std::move(fresh));
+                if(!cached.match.presets)continue;
+                const bool hintsOnly=(cached.match.presets&KeyHintAreas) && !(cached.match.presets&effectiveMask) &&
+                    !LayoutDemand() && settings->hiddenPaths.empty();
+                if(hintsOnly)
                 {
-                    drawings.push_back({renderer,"Renderer",true});
-                    // Preserve multiple drawing components on the same object.
-                    for(const char* type:{"ParticleSystemRenderer","MeshRenderer","SkinnedMeshRenderer","TrailRenderer","LineRenderer","SpriteRenderer","BillboardRenderer","GPUParticleSystemRenderer"})if(auto* extra=Component(object,type))
-                        if(std::none_of(drawings.begin(),drawings.end(),[&](const Drawing& d){return d.component==extra;}))
-                            drawings.push_back({extra,type,true});
-                }
-                else if(auto* particles=Component(object,"ParticleSystemRenderer"))
-                    drawings.push_back({particles,"ParticleSystemRenderer",true});
-                // Non-drawing masks are cached for parameter refresh only.
-                if(drawings.empty() && smoothMask)drawings.push_back({smoothMask,"SmoothMask",false,true});
-                if(drawings.empty() && rectMask)drawings.push_back({rectMask,"RectMask2D",false,true});
-                for(const auto& drawing:drawings)
-                {
-                    auto* component=drawing.component;
-                    const int id=Id(component);auto old=records.find(id);
-                    if(old==records.end() || old->second.token!=component || old->second.object!=cached.object || old->second.path!=item.path ||
-                        old->second.chain!=cached.chain || old->second.graphicToken!=graphic)
+                    partialHintDiscovery=true;
+                    if(!reuse || !cached.hintsOnly)
                     {
-                        if(old!=records.end())Restore(old->second);
-                        Record r;r.id=id;r.object=cached.object;r.transform=transformId;r.graphic=Id(graphic);r.graphicToken=graphic;
-                        r.anchor=anchorId;r.anchorTransform=anchorTransformId;r.path=item.path;r.scopePath=scopePath;r.kind=drawing.kind;r.match=cached.match;
-                        r.renderer=drawing.renderer;r.token=component;r.chain=cached.chain;r.layoutOnly=drawing.layoutOnly;
-                        r.smoothMask=Id(smoothMask);r.smoothMaskToken=smoothMask;
-                        r.rectMask=Id(rectMask);r.rectMaskToken=rectMask;
-                        records[id]=std::move(r);added.insert(id);
+                        cached.graphicToken=Component(object,"Graphic");cached.graphic=Id(cached.graphicToken);
+                        // A pooled object can lose its key marker while its drawing is still hidden.
+                        if(hadDrawings)
+                            DiscoverDrawings(cached,object,item.transform,anchorId,anchorTransformId,scopePath);
                     }
-                    else if(old->second.match.presets!=cached.match.presets)
-                    {old->second.match=cached.match;added.insert(id);}
                 }
-                // Keep each complete row together. The enclosing container is
-                // animated independently, so it must retain its native position.
-                const std::string teamContent="GrpMainPage/TeamBtnContainer/Content";
-                if(Within(item.path,teamContent) && item.path.size()>teamContent.size() &&
-                    item.path.find('/',teamContent.size()+1)==std::string::npos && !records.count(transformId) && Component(object,"RectTransform"))
-                {
-                    Record r;r.id=transformId;r.object=cached.object;r.transform=transformId;r.token=item.transform;
-                    r.anchor=rootId;r.anchorTransform=rootTransformId;r.path=item.path;r.kind="HUDLayout";
-                    r.match=cached.match;r.match.unit=item.path;r.chain=cached.chain;r.layoutOnly=r.layoutRoot=r.marginRoot=r.rect=r.rectKnown=true;
-                    records.emplace(transformId,std::move(r));added.insert(transformId);layoutIds.push_back(transformId);layoutPaths.emplace(item.path,transformId);
-                }
+                else if(!reuse || cached.hintsOnly || !SamePlaybackDrawings(cached,object))
+                    DiscoverDrawings(cached,object,item.transform,anchorId,anchorTransformId,scopePath);
+                cached.hintsOnly=hintsOnly;
                 if(!descendants)continue;
                 const int count=api.count(item.transform,nullptr);nodes[transformId].children=count;
                 if(item.depth>=32 || count<0 || count>1024)continue;
-                auto& childIds=nodes[transformId].childIds;childIds.reserve(static_cast<size_t>(count));
-                for(int i=0;i<count;++i){auto* child=api.child(item.transform,i,nullptr);childIds.push_back(Id(child));if(child)work.push_back({child,item.path+"/"+Name(child),item.depth+1});}
+                auto& childIds=cached.childIds;childIds.clear();childIds.reserve(static_cast<size_t>(count));
+                for(int i=0;i<count;++i)
+                {
+                    auto* child=api.child(item.transform,i,nullptr);const int id=Id(child);childIds.push_back(id);
+                    if(!child)continue;
+                    resolved.Store(id,child);parents.Store(id,transformId);
+                    work.push_back({child,item.path+"/"+Name(child),item.depth+1});
+                }
             }
-            if(!refresh && descendants && work.empty())covered.insert(region.path);
+            if(!refresh && descendants && complete && work.empty() && records.size()<RecordLimit)covered.insert(region.path);
         }
         void EnsureRegions()
         {
-            LoadRegions();
             for(const auto& region:regions)
             {
                 if(!RegionNeeded(region) || Covered(region.path) || attempted.count(region.path))continue;
@@ -526,31 +650,57 @@ namespace HUD
         {
             return checkedQuestProbes[static_cast<unsigned>(object)%checkedQuestProbes.size()];
         }
-        bool PruneVisualCache()
+        void PruneDrawingCache()
         {
-            const auto oldRecords=records.size(),oldRegions=regions.size();
             for(auto it=records.begin();it!=records.end();)
-                if(Resolve(it->first)!=it->second.token)it=records.erase(it);else ++it;
+                if(Resolve(it->first)!=it->second.token)
+                {hiddenDrawings.erase(it->first);it=records.erase(it);}else ++it;
             for(auto it=nodes.begin();it!=nodes.end();)
-                if(!Resolve(it->first))it=nodes.erase(it);else ++it;
-            layoutIds.erase(std::remove_if(layoutIds.begin(),layoutIds.end(),[](int id){return !records.count(id);}),layoutIds.end());
+                if(Resolve(it->first)!=it->second.transformToken)it=nodes.erase(it);else ++it;
+            nextNodeSweep=std::min(NodeLimit,nodes.size()+512);
+            nextRecordSweep=std::min(RecordLimit,records.size()+512);
+        }
+        void PruneLayoutCache()
+        {
+            layoutIds.erase(std::remove_if(layoutIds.begin(),layoutIds.end(),[](int id){
+                const auto it=records.find(id);
+                if(it==records.end() || !it->second.layoutRoot)return true;
+                if(Resolve(id)==it->second.token)return false;
+                records.erase(it);return true;
+            }),layoutIds.end());
             for(auto it=layoutPaths.begin();it!=layoutPaths.end();)
-                if(!records.count(it->second))it=layoutPaths.erase(it);else ++it;
+                if(const auto r=records.find(it->second);r==records.end() || !r->second.layoutRoot || r->second.path!=it->first)
+                    it=layoutPaths.erase(it);else ++it;
             for(auto it=unitBindings.begin();it!=unitBindings.end();)
                 if(Resolve(it->second.transform)!=it->second.token)it=unitBindings.erase(it);else ++it;
+        }
+        bool PruneRegions()
+        {
+            const auto oldRegions=regions.size();
             regions.erase(std::remove_if(regions.begin(),regions.end(),[](const Region& r){
-                return (r.source && Resolve(r.source)!=r.sourceToken) || (r.transform && Resolve(r.object)!=r.token);
+                const bool dead=(r.source && Resolve(r.source)!=r.sourceToken) || (r.transform && Resolve(r.object)!=r.token);
+                if(dead){covered.erase(r.path);attempted.erase(r.path);}
+                return dead;
             }),regions.end());
             if(regions.size()!=oldRegions)ReclassifyCachedRegions();
-            return records.size()!=oldRecords || regions.size()!=oldRegions;
+            return regions.size()!=oldRegions;
         }
         bool DiscoverVisuals(const std::vector<VisualEvent>& events)
         {
             const bool probeQuest=settings->scale!=1 || (effectiveMask&QuestTrackingMask);
             if(events.empty() && (!probeQuest || pendingQuestProbes.empty()))return false;
-            const bool pruned=!events.empty() && PruneVisualCache();
-            struct Request {std::string path;int transform;bool subtree;};
+            struct Request {std::string path;int transform;bool subtree,playback;};
             std::vector<Request> requests;
+            std::unordered_map<int,size_t> requestIndex;
+            auto request=[&](const std::string& path,int transform,bool subtree,bool playback=false){
+                auto [it,inserted]=requestIndex.try_emplace(transform,requests.size());
+                if(inserted)requests.push_back({path,transform,subtree,playback});
+                else {
+                    auto& existing=requests[it->second];
+                    existing.subtree|=subtree;
+                    existing.playback=existing.playback && playback;
+                }
+            };
             std::unordered_map<int,std::string> eventPaths;
             std::unordered_set<int> outside;
             std::unordered_set<int> scopedQuestRoots;
@@ -569,10 +719,6 @@ namespace HUD
                 auto* value=Resolve(transform);if(!value){outside.insert(transform);return false;}
                 const auto& prefix=eventPaths.at(parent);
                 eventPaths.emplace(transform,prefix+(prefix.empty()?"":"/")+Name(value));return true;
-            };
-            auto contains=[](int ancestor,int descendant){
-                for(unsigned depth=0;descendant && depth<48;++depth)
-                {if(descendant==ancestor)return true;descendant=Parent(descendant);}return false;
             };
             std::unordered_map<int,bool> questPrefabScopes;
             auto inQuestPrefabScope=[&](auto&& self,int transform,unsigned depth)->bool {
@@ -598,8 +744,9 @@ namespace HUD
                 auto* object=event.gameObject?component:api.owner(component,nullptr);
                 auto* transform=object?api.transform(object,nullptr):nullptr;if(!transform)continue;
                 const int transformId=Id(transform),objectId=Id(object);
+                resolved.Store(transformId,transform);
                 if(scopedQuestRoots.count(transformId))scopedQuestTouched=true;
-                if(const auto cached=nodes.find(transformId);cached!=nodes.end() && cached->second.object==objectId)
+                if(const auto cached=nodes.find(transformId);cached!=nodes.end() && cached->second.transformToken==transform && cached->second.object==objectId)
                 {
                     const auto& node=cached->second;
                     if(!node.chain.empty() && scopedQuestRoots.count(node.chain.back().second))scopedQuestTouched=true;
@@ -631,13 +778,11 @@ namespace HUD
                 }
                 if(!eventPath(eventPath,transformId,0))continue;
                 const auto& path=eventPaths.at(transformId);
-                if(Forbidden(path) || !Classify(path,regions).presets)continue;
+                if(Forbidden(path))continue;
                 if(std::none_of(regions.begin(),regions.end(),[&](const Region& r){return Within(path,r.path) && RegionNeeded(r);}))continue;
                 // Unity permits siblings with identical names. Coalesce actual
                 // transform ancestry so one clone never suppresses another.
-                if(std::any_of(requests.begin(),requests.end(),[&](const Request& r){return (r.subtree && contains(r.transform,transformId)) || (r.transform==transformId && r.subtree==event.subtree);}))continue;
-                if(event.subtree)requests.erase(std::remove_if(requests.begin(),requests.end(),[&](const Request& r){return contains(transformId,r.transform);}),requests.end());
-                requests.push_back({path,transformId,event.subtree});
+                request(path,transformId,event.subtree,event.playback);
             }
             // The typed lifecycle events register immediately. Only the fallback
             // for unknown prefab roots shares this work across render passes.
@@ -661,7 +806,7 @@ namespace HUD
                             return candidate.preset==UI::QuestTracking && candidate.source==source && candidate.sourceToken==hint;
                         });
                         result.source=source;result.sourceToken=hint;
-                        if(region!=regions.end())requests.push_back({region->path,probe.transform,true});
+                        if(region!=regions.end())request(region->path,probe.transform,true);
                     }
                     break;
                 }
@@ -669,9 +814,17 @@ namespace HUD
             }
             // Known nodes are reused. A new Graphic caches just its own node;
             // explicit prefab/effect/row events may fill a changed small subtree.
-            for(const auto& request:requests)
-                DiscoverRegion({request.path,UI::AllMainUi},true,request.subtree,Resolve(request.transform));
-            return pruned || scopedQuestTouched || !requests.empty();
+            for(const auto& entry:requests)
+            {
+                int ancestor=Parent(entry.transform);
+                bool coveredByRequest=false;
+                for(unsigned depth=0;ancestor && depth<48;++depth,ancestor=Parent(ancestor))
+                    if(const auto it=requestIndex.find(ancestor);it!=requestIndex.end() && requests[it->second].subtree &&
+                        (!requests[it->second].playback || entry.playback))
+                    {coveredByRequest=true;break;}
+                if(!coveredByRequest)DiscoverRegion({entry.path,UI::AllMainUi},true,entry.subtree,Resolve(entry.transform),entry.playback);
+            }
+            return scopedQuestTouched;
         }
         std::string MarginPath(const Region& region)
         {
@@ -892,41 +1045,47 @@ namespace HUD
                 r.layout.applied=true;
             }
         }
-        void ApplyVisibility(bool maintain=false)
+        void UpdateHiddenDrawings(const std::unordered_set<int>& dirty)
         {
-            for(auto& pair:records)
+            for(int id:dirty)
             {
-                auto& r=pair.second;if(r.layoutOnly || (!maintain && !visibilityDirty.count(r.id)))continue;
-                if(!HiddenNow(r) && !r.alphaChanged && !r.rendererChanged)continue;
-                // Live component tokens and the cached parent chain prove the
-                // region membership; toggles do not need to resolve names again.
-                Guard([&]{
-                if(!Identity(r)){Restore(r);return;}
-                const bool hidden=HiddenNow(r);if(hidden && !Active(r.transform))return;
-                auto* component=Resolve(r.id);
-                if(r.renderer)
-                {
-                    const bool current=api.rendererEnabled(component,nullptr);
-                    if(hidden && current){r.enabled=current;r.rendererChanged=true;api.setRendererEnabled(component,false,nullptr);}
-                    else if(!hidden && r.rendererChanged){if(!current)api.setRendererEnabled(component,r.enabled,nullptr);r.rendererChanged=false;}
+                const auto it=records.find(id);
+                if(it==records.end())continue;
+                auto& r=it->second;
+                if(!r.layoutOnly && HiddenNow(r))hiddenDrawings.insert(id);
+                else {
+                    hiddenDrawings.erase(id);
+                    if(r.alphaChanged || r.rendererChanged)Guard([&]{Restore(r);});
                 }
-                else
-                {
-                    Color color{};api.color(component,&color,nullptr);if(!std::isfinite(color.a))return;
-                    if(hidden && !Near(color.a,0,.00001f))
-                    {r.alpha=color.a;r.alphaChanged=true;api.setAlpha(component,0.f,nullptr);}
-                    else if(!hidden && r.alphaChanged)
-                    {if(Near(color.a,0,.00001f))api.setAlpha(component,r.alpha,nullptr);r.alphaChanged=false;}
-                }
-                });
             }
         }
         void MaintainVisibility()
         {
-            if(!settings || restored || faulted.load() || records.empty())return;
-            if(!effectiveMask && settings->hiddenPaths.empty())return;
-            if(api.resolve(rootId,nullptr)!=rootToken || api.resolve(pageId,nullptr)!=pageToken)return;
-            ClearFrame();ApplyVisibility(true);
+            if(restored || faulted.load() || hiddenDrawings.empty())return;
+            if(Resolve(rootId)!=rootToken || Resolve(pageId)!=pageToken)return;
+            for(auto it=hiddenDrawings.begin();it!=hiddenDrawings.end();)
+            {
+                auto record=records.find(*it);
+                if(record==records.end() || Resolve(*it)!=record->second.token)
+                {it=hiddenDrawings.erase(it);continue;}
+                ++it;
+                auto& r=record->second;
+                Guard([&]{
+                    if(!Identity(r)){Restore(r);return;}
+                    auto* component=r.token;
+                    if(r.renderer)
+                    {
+                        if(api.rendererEnabled(component,nullptr) && Active(r.transform))
+                        {r.enabled=true;r.rendererChanged=true;api.setRendererEnabled(component,false,nullptr);}
+                    }
+                    else
+                    {
+                        Color color{};api.color(component,&color,nullptr);
+                        if(std::isfinite(color.a) && !Near(color.a,0,.00001f) && Active(r.transform))
+                        {r.alpha=color.a;r.alphaChanged=true;api.setAlpha(component,0.f,nullptr);}
+                    }
+                });
+            }
         }
         bool ParentLinear(const Record& r,std::unordered_map<int,Matrix>& cache,Matrix& result)
         {
@@ -947,7 +1106,7 @@ namespace HUD
         {
             if(!settings || restored || faulted.load() || layoutIds.empty() || !LayoutDemand())return;
             if(api.resolve(rootId,nullptr)!=rootToken)return;
-            ClearFrame();std::unordered_map<int,Matrix> linears;
+            std::unordered_map<int,Matrix> linears;
             // One controller owns each unit. Native animations keep all child
             // transforms; only the unit's position and scale are composed here.
             for(int id:layoutIds)
@@ -967,8 +1126,15 @@ namespace HUD
                 V2 translation{};
                 if(!r.layoutSource)
                 {
-                    Matrix parent{};
-                    if(!ParentLinear(r,linears,parent) || !InverseVector(parent,r.canvasShift,translation))continue;
+                    if(Same(r.canvasShift,V2{}))
+                    {
+                        if(!std::all_of(r.chain.begin(),r.chain.end(),[](const auto& edge){return Parent(edge.first)==edge.second;}))continue;
+                    }
+                    else
+                    {
+                        Matrix parent{};
+                        if(!ParentLinear(r,linears,parent) || !InverseVector(parent,r.canvasShift,translation))continue;
+                    }
                 }
                 V3 desiredScale=scale;
                 if(r.applyScale)
@@ -1051,13 +1217,28 @@ namespace HUD
             {if(p==UI::MainPagePath)return true;if(Within(p,UI::MainPagePath) && Within(r.path,p.substr(std::char_traits<char>::length(UI::MainPagePath)+1)))return true;}
             return false;
         }
+        void DrainVisualEvents(std::vector<VisualEvent>& events)
+        {
+            if(!haveVisualEvents.load(std::memory_order_acquire))return;
+            std::lock_guard<std::mutex> lock(visualMutex);
+            auto drain=[&](std::deque<int>& order,size_t budget,bool typed){
+                while(budget-- && !order.empty())
+                {
+                    const auto it=visualEvents.find(order.front());order.pop_front();
+                    if(it==visualEvents.end() || (it->second.preset!=UI::PresetCount)!=typed)continue;
+                    events.push_back(it->second);visualEvents.erase(it);
+                }
+            };
+            drain(typedVisualOrder,typedVisualOrder.size(),true);
+            drain(visualOrder,VisualEventBudget,false);
+            if(visualEvents.empty()){visualOrder.clear();haveVisualEvents.store(false,std::memory_order_release);}
+        }
         void Update()
         {
             const auto next=std::atomic_load_explicit(&pending,std::memory_order_acquire);
             const int captured=pendingPage.exchange(0,std::memory_order_acq_rel);const auto command=commands.exchange(0,std::memory_order_acq_rel);
             std::vector<VisualEvent> events;
-            if(haveVisualEvents.load(std::memory_order_acquire))
-            {std::lock_guard<std::mutex> lock(visualMutex);events.swap(visualEvents);haveVisualEvents.store(false,std::memory_order_release);}
+            DrainVisualEvents(events);
             if(command&1)restoreToggled=!restoreToggled;
             const bool nextRestored=restoreToggled || holdRestoreDown.load(std::memory_order_acquire);
             const bool restoreChanged=nextRestored!=restored;
@@ -1068,8 +1249,9 @@ namespace HUD
             const auto previous=settings;settings=next;
             const bool uiChanged=!previous || !SameUi(*previous,*settings);
             if(!uiChanged && !captured && !command && !restoreChanged && !scopedLayoutChange && !questWork && events.empty())return;
-            ClearFrame();visibilityDirty.clear();layoutDirty.clear();added.clear();
+            visibilityDirty.clear();layoutDirty.clear();added.clear();
             bool force=!previous || captured!=0 || restoreChanged;
+            const auto oldMask=effectiveMask;
             if(uiChanged)
             {
                 effectiveMask=HiddenMask(*settings);
@@ -1080,17 +1262,30 @@ namespace HUD
             if(!Demand() && events.empty() && !(command&2)){RestoreAll();return;}
             if(!captured && !DiscoverRoot(0,replaced))return;force=force || replaced;
             const auto regionCount=regions.size();
+            const bool removedRegions=!events.empty() && PruneRegions();
             RegisterVisualSources(events);
             if(!Demand() && !(command&2)){RestoreAll();return;}
             if(command&2){LoadRegions(true);MaintainLayouts();Export();ResetCache();LoadRegions(true);force=true;}
             if(faulted.load()){RestoreAll();return;}
-            if(force || uiChanged || scopedLayoutChange || !events.empty())EnsureRegions();
+            if(uiChanged && partialHintDiscovery && (LayoutDemand() || !settings->hiddenPaths.empty() || (effectiveMask&~oldMask&~KeyHintsMask)))
+            {
+                // Broader settings can require drawings omitted while only key hints were hidden.
+                InvalidateCoverage(TeamHudPath);InvalidateCoverage(SkillHudPath);partialHintDiscovery=false;
+            }
+            if(force || uiChanged || scopedLayoutChange || !events.empty())LoadRegions();
+            if(force || uiChanged || scopedLayoutChange || removedRegions || regionCount!=regions.size())EnsureRegions();
             const bool visualsChanged=DiscoverVisuals(events);
-            if(!force && !uiChanged && !scopedLayoutChange && !visualsChanged && added.empty() && regionCount==regions.size())return;
+            if(!force && !uiChanged && !scopedLayoutChange && !visualsChanged && !removedRegions && added.empty() && regionCount==regions.size())return;
+            if(!force && !uiChanged && !restored && !scopedLayoutChange && !LayoutDemand())
+            {
+                UpdateHiddenDrawings(added);
+                return;
+            }
+            PruneLayoutCache();
             EnsureLayoutRoots();
             if(restored){RestoreAll();return;}
             const UI::Settings defaults;const auto& old=previous?*previous:defaults;
-            const auto hideChanged=HiddenMask(old)^effectiveMask;
+            const auto hideChanged=oldMask^effectiveMask;
             const bool pathsChanged=old.hiddenPaths!=settings->hiddenPaths;
             const bool scaleChanged=old.scale!=settings->scale,alignChanged=old.alignRightButtons!=settings->alignRightButtons;
             const unsigned edges=(old.marginLeft!=settings->marginLeft?Left:0)|(old.marginRight!=settings->marginRight?Right:0)|
@@ -1114,7 +1309,7 @@ namespace HUD
                 for(int id:layoutDirty){auto& r=records.at(id);if(!r.layoutTarget && r.layout.changed)RestoreLayout(r);}
                 if(LayoutDemand())ApplyLayouts();
             }
-            ApplyVisibility();RefreshMasks();
+            UpdateHiddenDrawings(visibilityDirty);RefreshMasks();
         }
 
         void __fastcall OnAwake(void* page,void* method)
@@ -1129,15 +1324,33 @@ namespace HUD
                 (preset==UI::PresetCount && !watchVisuals.load(std::memory_order_acquire)))return false;
             const DWORD thread=uiThread.load();return !thread || thread==GetCurrentThreadId();
         }
-        bool QueueVisual(void* component,UI::Preset preset=UI::PresetCount,const char* type=nullptr,bool subtree=false,bool gameObject=false)
+        bool QueueVisual(void* component,UI::Preset preset=UI::PresetCount,const char* type=nullptr,bool subtree=false,bool gameObject=false,bool playback=false)
         {
             if(!component || !CanQueueVisual(preset))return false;
             bool queued=false;
             try{Guard([&]{
                 const int id=Id(component);if(!id)return;
                 std::lock_guard<std::mutex> lock(visualMutex);
-                if(visualEvents.size()>=VisualEventLimit)return;
-                visualEvents.push_back({id,component,preset,type,subtree,gameObject});haveVisualEvents.store(true,std::memory_order_release);queued=true;
+                const VisualEvent event{id,component,preset,type,subtree,gameObject,playback};
+                auto [it,inserted]=visualEvents.try_emplace(id,event);
+                if(inserted)
+                {
+                    (preset==UI::PresetCount?visualOrder:typedVisualOrder).push_back(id);
+                }
+                else
+                {
+                    auto& existing=it->second;
+                    const bool wasTyped=existing.preset!=UI::PresetCount;
+                    if(existing.token!=component)existing=event;
+                    else
+                    {
+                        existing.subtree|=subtree;existing.playback=existing.playback && playback;
+                        if(preset!=UI::PresetCount){existing.preset=preset;existing.type=type;}
+                    }
+                    if(wasTyped!=(existing.preset!=UI::PresetCount))
+                        (wasTyped?visualOrder:typedVisualOrder).push_back(id);
+                }
+                haveVisualEvents.store(true,std::memory_order_release);queued=true;
             });}catch(...){}
             return queued;
         }
@@ -1145,14 +1358,14 @@ namespace HUD
         {originalGraphicEnable(graphic,method);QueueVisual(graphic);}
         void __fastcall OnGraphicLightActivate(void* graphic,void* method)
         {originalGraphicLightActivate(graphic,method);QueueVisual(graphic);}
-        bool QueueEffectInstance(void* effect)
+        bool QueueEffectInstance(void* effect,bool playback=false)
         {
             if(!effect || !CanQueueVisual(UI::PresetCount))return false;
             bool queued=false;
             Guard([&]{
                 // Both effect owners store the mounted GameObject at 0x20 in both 7.2 builds.
                 auto* instance=*reinterpret_cast<void**>(static_cast<unsigned char*>(effect)+0x20);
-                queued=QueueVisual(instance,UI::PresetCount,nullptr,true,true);
+                queued=QueueVisual(instance,UI::PresetCount,nullptr,true,true,playback);
             });
             return queued;
         }
@@ -1161,7 +1374,7 @@ namespace HUD
         void __fastcall OnEffectSetObject(void* effect,void* prefab,void* method)
         {originalEffectSetObject(effect,prefab,method);QueueEffectInstance(effect);}
         void __fastcall OnEffectPlay(void* effect,bool includeChildren,void* method)
-        {originalEffectPlay(effect,includeChildren,method);QueueEffectInstance(effect);}
+        {originalEffectPlay(effect,includeChildren,method);QueueEffectInstance(effect,true);}
         void __fastcall OnFeatureEffectMount(void* effect,void* method)
         {originalFeatureEffectMount(effect,method);QueueEffectInstance(effect);}
         void __fastcall OnQuestEnable(void* quest,void* method)
@@ -1203,7 +1416,7 @@ namespace HUD
         {
             originalRender(method);if(!ready.load(std::memory_order_acquire) || applying)return;
             DWORD empty=0;uiThread.compare_exchange_strong(empty,GetCurrentThreadId());if(uiThread.load()!=GetCurrentThreadId())return;
-            applying=true;bool ok=false;try{ok=Guard([]{Update();MaintainLayouts();MaintainVisibility();});}catch(...){}
+            applying=true;bool ok=false;try{ok=Guard([]{ClearFrame();Update();MaintainLayouts();MaintainVisibility();});}catch(...){}
             if(!ok){faulted.store(true);ready.store(false);try{RestoreAll();}catch(...){}}
             applying=false;
         }
