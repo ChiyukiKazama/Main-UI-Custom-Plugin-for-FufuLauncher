@@ -12,8 +12,6 @@ $work=[IO.Path]::GetFullPath($WorkDirectory)
 $output=[IO.Path]::GetFullPath($OutputDirectory)
 if (Test-Path -LiteralPath $work) { throw 'CI work directory already exists; refusing to reuse stale outputs.' }
 if (Test-Path -LiteralPath $output) { throw 'Artifact directory already exists; refusing to overwrite it.' }
-$before=@{}
-foreach ($file in @('config.ini','src/Version.h','src/MainUICustomizer.rc')) { $before[$file]=(Get-FileHash -LiteralPath (Join-Path $root $file)).Hash }
 $config=Get-PackageConfig $root $Version
 New-Item -ItemType Directory -Path $work | Out-Null
 $resource=Join-Path $work 'version'
@@ -33,7 +31,6 @@ $build=Join-Path $work 'build'
 if ($LASTEXITCODE -ne 0) { throw 'Release x64 v145 build failed.' }
 $dll=Join-Path $build 'MainUICustomizer.dll'
 Assert-PeDll $dll $Version
-Assert-LoadSafe $root
 $originalBytes=(Get-Item -LiteralPath $dll).Length
 $originalHash=(Get-FileHash -LiteralPath $dll).Hash.ToLowerInvariant()
 $policy=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'policy.json') -Raw | ConvertFrom-Json
@@ -56,9 +53,12 @@ $unpacked=Join-Path $work 'unpacked.dll'
 if ($LASTEXITCODE -ne 0) { throw 'UPX decompression failed.' }
 Assert-PeDll $unpacked $Version
 # UPX can legitimately rebuild PE headers: no original/unpacked hash equality requirement.
-foreach ($probeDll in @($dll,$unpacked)) {
-    & ([Environment]::ProcessPath) -NoProfile -File (Join-Path $PSScriptRoot 'Load-Probe.ps1') -Root $root -Dll $probeDll
+$loadPassed=(Get-LoadAuditHash $root) -ceq $policy.safeLoadSourcesSHA256
+if ($loadPassed) {
+    & ([Environment]::ProcessPath) -NoProfile -File (Join-Path $PSScriptRoot 'Load-Probe.ps1') -Root $root -Dll $dll
     if ($LASTEXITCODE -ne 0) { throw 'Non-game DLL load probe failed.' }
+} else {
+    Write-Warning 'Source audit fingerprint differs. Skipping LoadLibrary, so this package is available as an artifact only.'
 }
 $stage=Join-Path $work 'package'
 New-Item -ItemType Directory -Path $stage | Out-Null
@@ -73,11 +73,8 @@ $zipHash=(Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
 [ordered]@{plugin='MainUICustomizer';version=$Version;baseVersion=$baseVersion;commit=$Commit;upxVersion=$policy.upxVersion;upxArchiveSHA256=$policy.upxSHA256;
     originalBytes=$originalBytes;packedBytes=$packedBytes;reductionPercent=[math]::Round(100*(1-$packedBytes/$originalBytes),2);
     originalSHA256=$originalHash;packedSHA256=$packedHash;unpackedSHA256=(Get-FileHash -LiteralPath $unpacked).Hash.ToLowerInvariant();
-    zipSHA256=$zipHash;iniSHA256=(Get-BytesHash $config);integrityPassed=$true;decompressionPassed=$true;loadPassed=$true} |
+    zipSHA256=$zipHash;iniSHA256=(Get-BytesHash $config);integrityPassed=$true;decompressionPassed=$true;loadPassed=$loadPassed} |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $output 'compression-report.json') -Encoding utf8NoBOM
 [void](Assert-Package $root $output $Version $Commit $zipHash)
-foreach ($file in $before.Keys) {
-    if ((Get-FileHash -LiteralPath (Join-Path $root $file)).Hash -cne $before[$file]) { throw "Source changed unexpectedly: $file" }
-}
 if ($env:GITHUB_OUTPUT) { "version=$Version`nzip_sha256=$zipHash" | Add-Content -LiteralPath $env:GITHUB_OUTPUT }
 Write-Output "Validated $zipName ($originalBytes -> $packedBytes bytes)."

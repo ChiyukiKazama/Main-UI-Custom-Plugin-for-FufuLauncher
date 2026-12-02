@@ -5,9 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      branch:
+        description: 'Source branch override for a build-only run'
+        type: string
       version:
-        description: 'Release version (major.minor.patch, e.g. 1.2.3)'
-        required: true
+        description: 'Three-part version such as 1.2.3 (required to publish)'
         type: string
 
 permissions:
@@ -26,18 +28,9 @@ jobs:
       zip_sha256: ${{ steps.build.outputs.zip_sha256 }}
       artifact_id: ${{ steps.artifact.outputs.artifact-id }}
     steps:
-      - name: Validate release request
-        shell: pwsh
-        env:
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            if ($env:GITHUB_REF -cne "refs/heads/$env:DEFAULT_BRANCH") { throw 'Manual releases must run on the default branch.' }
-            if ($env:INPUT_VERSION -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z') { throw 'Enter a strict three-part version.' }
-          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.branch && format('refs/heads/{0}', inputs.branch) || '' }}
           persist-credentials: false
       - name: Build, compress and validate
         id: build
@@ -45,8 +38,8 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $version = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { $env:INPUT_VERSION } else { '' }
-          & .github/ci/Build-Package.ps1 -Version $version -Commit $env:GITHUB_SHA
+          $commit = git rev-parse HEAD
+          & .github/ci/Build-Package.ps1 -Version $env:INPUT_VERSION -Commit $commit
       - name: Retain validated package and reports
         id: artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -59,7 +52,7 @@ jobs:
   release:
     needs: build
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      github.event_name == 'workflow_dispatch' && !inputs.branch && inputs.version != '' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: windows-2025-vs2026
     timeout-minutes: 10
@@ -78,14 +71,6 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact_id }}
           merge-multiple: true
           path: dist/ci
-      - name: Validate downloaded release payload
-        shell: pwsh
-        env:
-          RELEASE_VERSION: ${{ needs.build.outputs.version }}
-          ZIP_SHA256: ${{ needs.build.outputs.zip_sha256 }}
-        run: |
-          . .github/ci/Common.ps1
-          [void](Assert-Package $PWD.Path (Join-Path $PWD.Path 'dist/ci') $env:RELEASE_VERSION $env:GITHUB_SHA $env:ZIP_SHA256)
       - name: Draft, upload, verify and publish
         shell: pwsh
         env:

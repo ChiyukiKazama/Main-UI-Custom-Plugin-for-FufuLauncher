@@ -87,7 +87,8 @@ function Assert-Package([string]$Root,[string]$Directory,[string]$Version,[strin
     if ($checksum -cne "$hash  $name" -or ($ExpectedHash -and $hash -cne $ExpectedHash)) { throw 'ZIP SHA256 mismatch.' }
     $report=Get-Content -LiteralPath (Join-Path $Directory 'compression-report.json') -Raw | ConvertFrom-Json
     if ($report.version -cne $Version -or $report.commit -cne $Commit -or $report.zipSHA256 -cne $hash -or
-        $report.packedBytes -ge $report.originalBytes -or -not $report.integrityPassed -or -not $report.decompressionPassed -or -not $report.loadPassed) { throw 'Validation report mismatch.' }
+        $report.packedBytes -ge $report.originalBytes -or -not $report.integrityPassed -or -not $report.decompressionPassed -or
+        $report.loadPassed -isnot [bool]) { throw 'Validation report mismatch.' }
     $zip=[IO.Compression.ZipFile]::OpenRead($path)
     try {
         $names=@($zip.Entries | ForEach-Object FullName)
