@@ -58,7 +58,7 @@ if ($loadPassed) {
     & ([Environment]::ProcessPath) -NoProfile -File (Join-Path $PSScriptRoot 'Load-Probe.ps1') -Root $root -Dll $dll
     if ($LASTEXITCODE -ne 0) { throw 'Non-game DLL load probe failed.' }
 } else {
-    Write-Warning 'Source audit fingerprint differs. Skipping LoadLibrary, so this package is available as an artifact only.'
+    Write-Warning 'Source audit fingerprint differs. Skipping LoadLibrary. This package is eligible for pre-release only.'
 }
 $stage=Join-Path $work 'package'
 New-Item -ItemType Directory -Path $stage | Out-Null

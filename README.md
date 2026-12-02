@@ -89,19 +89,17 @@ Value = GrpMainPage/MapInfo/BtnClock | GrpMainPage/NetworkLatency
 
 默认分支推送及 PR 会执行 Release x64 构建、UPX 压缩与成品校验，使用 `src/Version.h` 的基础版本。其他分支推送不构建，不通过 tag 推送发布。流程使用带 VS 2026 的 `windows-2025-vs2026` runner，经 `vswhere` 查找 VS 18.x MSBuild，明确使用 v145。
 
-在 **Actions → Build and manual release → Run workflow** 可以手动构建。`branch` 可填写仓库内的分支名（例如 `security`），留空则构建下拉菜单选中的分支。`version` 留空时使用所选源码的基础版本。填写 `branch` 的运行只生成 Actions 构建产物。
+在 **Actions → Build and manual release → Run workflow**，用分支下拉菜单选择包含新版工作流的分支，再填写 `version`（例如 `1.2.3`）。版本使用三段不带前导零的整数，每段为 0 到 65535。选 `master` 会发布正式版 `v1.2.3`。选其他分支会公开发布 Pre-release `v1.2.3-preview.<提交哈希前12位>`，正式版保留 Latest 标记。
 
-发布时，在下拉菜单选择默认分支，留空 `branch`，填写 `version`（例如 `1.2.3`）。版本使用三段不带前导零的整数，每段为 0 到 65535。
-
-构建版本写入临时版本资源和包内默认 INI 的 `General.Version`，用于 DLL 产品版本和 ZIP 文件名；手动发布也用它生成 Release 标题及 `v版本号` tag。DLL 文件版本采用对应的四段 Windows 格式，例如 `1.2.3.0`。仓库默认 INI 的版本值无需与头文件同步，新增配置节或配置项会原样打入 ZIP。打包不读取本机输出目录中的配置，也不操作用户已安装的配置。
+构建版本写入临时版本资源和包内默认 INI 的 `General.Version`，用于 DLL 产品版本和 ZIP 文件名。预发布后缀用于 GitHub tag 和标题。DLL 文件版本采用对应的四段 Windows 格式，例如 `1.2.3.0`。仓库默认 INI 的版本值无需与头文件同步，新增配置节或配置项会原样打入 ZIP。打包不读取本机输出目录中的配置，也不操作用户已安装的配置。
 
 CI 从[官方 UPX 5.0.2 Release](https://github.com/upx/upx/releases/tag/v5.0.2) 下载固定的 win64 ZIP，并核对 `policy.json` 固定的 SHA256，再执行 `--best --ultra-brute`。必须通过 UPX 完整性、解压、体积减小、x64 PE DLL、版本资源、文件名与 ZIP 根目录校验。解压后的 DLL 不要求与原 DLL 哈希相同。
 
-加载检查在独立的非游戏 x64 PowerShell 子进程中运行压缩后的 DLL。源码与 `policy.json` 的审查指纹不一致时，构建会跳过加载检查，报告记录 `loadPassed=false`，压缩包仍可在 Actions 中下载。正式发布要求加载检查通过。更新 `safeLoadSourcesSHA256` 前，先审查 `PluginWorker` 的非游戏提前返回及全局初始化安全性。
+加载检查在独立的非游戏 x64 PowerShell 子进程中运行压缩后的 DLL。源码与 `policy.json` 的审查指纹不一致时，构建会跳过加载检查，报告与 Pre-release 说明会记录此状态。正式发布要求加载检查通过。更新 `safeLoadSourcesSHA256` 前，先审查 `PluginWorker` 的非游戏提前返回及全局初始化安全性。
 
-发布在全部构建校验通过后单独执行：已有同版本公开 Release 则跳过；存在同版本草稿则停止。没有同版本 Release 时，允许复用删除 Release 后遗留的 tag，将其更新为本次构建提交。新发布先创建草稿，再核对发布状态并创建或更新 tag，仅上传 ZIP，核对附件状态、名称、大小和下载回读 SHA256 后公开。失败保留草稿供人工检查，后续运行不会接管该草稿或覆盖附件；并发变化会停止发布。
+发布作业遇到已公开的同名 tag 会跳过，遇到未完成的同名草稿会停止。正式版可将删除 Release 后遗留的 tag 更新到本次构建提交，预发布 tag 必须对应本次提交。新建草稿后上传 ZIP，核对附件状态、名称、大小和下载回读 SHA256 后公开。失败保留草稿供人工检查。
 
-构建权限为 `contents: read`，发布作业仅在默认分支手动触发时获取 `contents: write`，使用仓库自带的 `GITHUB_TOKEN`，无需 PAT。发布作业按仓库串行执行，不取消正在执行的发布。ZIP、`.sha256` 和 `compression-report.json` 作为 Actions artifacts 保留 14 天；Release 只附带 ZIP。所用官方 Actions 固定到提交 SHA。
+构建权限为 `contents: read`。发布作业在手动运行时获取 `contents: write`，使用仓库自带的 `GITHUB_TOKEN`，无需 PAT。ZIP、`.sha256` 和 `compression-report.json` 作为 Actions artifacts 保留 14 天。Release 只附带 ZIP。所用官方 Actions 固定到提交 SHA。
 
 ## 许可证
 

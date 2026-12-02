@@ -5,11 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      branch:
-        description: 'Source branch override for a build-only run'
-        type: string
       version:
-        description: 'Three-part version such as 1.2.3 (required to publish)'
+        description: 'Three-part version such as 1.2.3'
+        required: true
         type: string
 
 permissions:
@@ -30,7 +28,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.branch && format('refs/heads/{0}', inputs.branch) || '' }}
           persist-credentials: false
       - name: Build, compress and validate
         id: build
@@ -51,9 +48,7 @@ jobs:
 
   release:
     needs: build
-    if: >-
-      github.event_name == 'workflow_dispatch' && !inputs.branch && inputs.version != '' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.version != ''
     runs-on: windows-2025-vs2026
     timeout-minutes: 10
     permissions:
