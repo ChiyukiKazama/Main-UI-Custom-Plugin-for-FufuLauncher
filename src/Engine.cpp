@@ -89,6 +89,12 @@ namespace HUD
             "MonoProgressGuideHint","MonoProgressGuideListedHint","MonoNearbyTrackableQuestHint","MonoHandbookQuestGuideHint","MonoReturnToQuestBtn"};
         thread_local bool applying=false;
         int rootId=0,rootTransformId=0,pageId=0;
+        void* mainTransform=nullptr;
+        void* pagesTransform=nullptr;
+        void* canvasTransformToken=nullptr;
+        std::unordered_set<void*> externalHudRoots;
+        std::unordered_set<void*> activeHudRoots;
+        bool checkSourcesAfterFilter=false;
         std::vector<int> layoutIds;
         std::unordered_map<std::string,int> layoutPaths;
         uint32_t effectiveMask=0;
@@ -339,6 +345,7 @@ namespace HUD
             (record.scaleRoot && settings->scale!=1) || (record.match.topRight && settings->alignRightButtons));}
         void ResetCache()
         {
+            externalHudRoots.clear();activeHudRoots.clear();
             RestoreAll();layoutIds.clear();layoutPaths.clear();records.clear();nodes.clear();covered.clear();attempted.clear();unitBindings.clear();
             hiddenDrawings.clear();partialHintDiscovery=false;nextNodeSweep=nextRecordSweep=512;
             pendingQuestProbes.clear();queuedQuestProbes.clear();checkedQuestProbes.fill({});
@@ -354,7 +361,10 @@ namespace HUD
             if(root!=rootToken || id!=rootId || page!=pageToken)
             {
                 ResetCache();rootId=id;rootToken=root;pageToken=page;
-                rootTransformId=root?Id(api.transform(root,nullptr)):0;pageId=Id(page);replaced=true;
+                mainTransform=root?api.transform(root,nullptr):nullptr;
+                pagesTransform=mainTransform?api.parent(mainTransform,nullptr):nullptr;
+                canvasTransformToken=pagesTransform?api.parent(pagesTransform,nullptr):nullptr;
+                rootTransformId=Id(mainTransform);pageId=Id(page);replaced=true;
             }
             return rootId && rootTransformId && pageId;
         }
@@ -393,12 +403,11 @@ namespace HUD
                 r.match=std::move(match);
             }
         }
-        bool RegisterTypedRegion(void* component,UI::Preset preset,const char* hintType=nullptr)
+        bool RegisterTypedRegion(void* component,UI::Preset preset,const char* type)
         {
-            if(!component)return false;
+            if(!component || !type)return false;
             const int source=Id(component);
             if(KnownRegionSource(source,component,preset))return true;
-            const char* type=hintType?hintType:(preset==UI::QuestTracking?"MonoQuestHintText":"MonoInteePanel");
             auto* object=component?api.owner(component,nullptr):nullptr;
             if(!object || Component(object,type)!=component)return false;
             auto* transform=api.transform(object,nullptr);if(!transform)return false;
@@ -414,7 +423,7 @@ namespace HUD
                 region.canvasTransform=Id(canvasTransform);
                 region.path=std::string("GrpMainPage/@")+type+"/"+std::to_string(region.object);
             }
-            if(!ValidRegion(region.path,preset))return false;
+            if(region.path=="GrpMainPage" || Forbidden(region.path) || preset==UI::AllMainUi)return false;
             const auto existing=std::find_if(regions.begin(),regions.end(),[&](const Region& r){return r.path==region.path && r.preset==preset && r.token==region.token;});
             if(existing!=regions.end())
             {existing->source=source;existing->sourceToken=component;return true;}
@@ -422,10 +431,18 @@ namespace HUD
             {
                 if(regions.size()>=256)return false;
                 regions.push_back(std::move(region));
+                if(regions.back().transform && RegionNeeded(regions.back()))externalHudRoots.insert(transform);
                 ReclassifyCachedRegions(&regions.back().path);
                 if(partialHintDiscovery && RegionNeeded(regions.back()))InvalidateCoverage(regions.back().path);
             }
             return true;
+        }
+        void* BindingValue(void* page,size_t index,bool all=false)
+        {
+            const auto& binding=Bindings()[index];
+            if(!binding.type && index<boundFields.size() && boundFields[index])return nullptr;
+            if(!all && settings->hiddenPaths.empty() && !RegionNeeded({"",binding.preset,Edges(binding.preset)}))return nullptr;
+            return *reinterpret_cast<void**>(static_cast<unsigned char*>(page)+binding.offset);
         }
         void LoadRegions(bool all=false)
         {
@@ -435,11 +452,9 @@ namespace HUD
             if(page)for(size_t i=0;i<Bindings().size();++i)
             {
                 const auto& binding=Bindings()[i];
-                const bool typed=binding.preset==UI::QuestTracking || binding.preset==UI::Interaction;
-                if((boundFields[i] && !typed) || (!all && !RegionNeeded({"",binding.preset,Edges(binding.preset)}) && settings->hiddenPaths.empty()))continue;
-                auto* value=*reinterpret_cast<void**>(static_cast<unsigned char*>(page)+binding.offset);
+                auto* value=BindingValue(page,i,all);
                 if(!value)continue;
-                if(typed){boundFields[i]=RegisterTypedRegion(value,binding.preset,binding.type);continue;}
+                if(binding.type){boundFields[i]=RegisterTypedRegion(value,binding.preset,binding.type);continue;}
                 auto* object=value && !binding.gameObject?api.owner(value,nullptr):value;if(!object)continue;
                 auto* transform=api.transform(object,nullptr);
                 const auto base=Path(transform,rootTransform);if(base.empty() || Forbidden(base))continue;
@@ -652,6 +667,7 @@ namespace HUD
         }
         void PruneDrawingCache()
         {
+            activeHudRoots.clear();
             for(auto it=records.begin();it!=records.end();)
                 if(Resolve(it->first)!=it->second.token)
                 {hiddenDrawings.erase(it->first);it=records.erase(it);}else ++it;
@@ -674,15 +690,27 @@ namespace HUD
             for(auto it=unitBindings.begin();it!=unitBindings.end();)
                 if(Resolve(it->second.transform)!=it->second.token)it=unitBindings.erase(it);else ++it;
         }
+        void RefreshAdmissionRoots()
+        {
+            activeHudRoots.clear();externalHudRoots.clear();
+            for(const auto& region:regions)if(region.transform && RegionNeeded(region))
+                if(auto* t=Resolve(region.transform))externalHudRoots.insert(t);
+        }
+        bool ExpiredRegion(const Region& r)
+        {return (r.source && Resolve(r.source)!=r.sourceToken) || (r.transform && Resolve(r.object)!=r.token);}
         bool PruneRegions()
         {
             const auto oldRegions=regions.size();
             regions.erase(std::remove_if(regions.begin(),regions.end(),[](const Region& r){
-                const bool dead=(r.source && Resolve(r.source)!=r.sourceToken) || (r.transform && Resolve(r.object)!=r.token);
+                const bool dead=ExpiredRegion(r);
                 if(dead){covered.erase(r.path);attempted.erase(r.path);}
                 return dead;
             }),regions.end());
-            if(regions.size()!=oldRegions)ReclassifyCachedRegions();
+            if(regions.size()!=oldRegions)
+            {
+                RefreshAdmissionRoots();
+                ReclassifyCachedRegions();
+            }
             return regions.size()!=oldRegions;
         }
         bool DiscoverVisuals(const std::vector<VisualEvent>& events)
@@ -1242,7 +1270,9 @@ namespace HUD
             if(command&1)restoreToggled=!restoreToggled;
             const bool nextRestored=restoreToggled || holdRestoreDown.load(std::memory_order_acquire);
             const bool restoreChanged=nextRestored!=restored;
-            const bool scopedLayoutChange=std::exchange(scopedLayoutsChanged,false);
+            const bool retiredSource=std::exchange(checkSourcesAfterFilter,false) && events.empty() &&
+                std::any_of(regions.begin(),regions.end(),ExpiredRegion);
+            const bool scopedLayoutChange=std::exchange(scopedLayoutsChanged,false) || retiredSource;
             const bool questWork=!pendingQuestProbes.empty() && (next->scale!=1 || next->hiddenPresets[UI::QuestTracking] || next->hiddenPresets[UI::AllMainUi]);
             if(next==settings && !captured && !command && !restoreChanged && !scopedLayoutChange && !questWork && events.empty())return;
             restored=nextRestored;
@@ -1255,6 +1285,7 @@ namespace HUD
             if(uiChanged)
             {
                 effectiveMask=HiddenMask(*settings);
+                RefreshAdmissionRoots();
                 watchVisuals.store(Demand(),std::memory_order_release);
             }
             bool replaced=false;
@@ -1262,7 +1293,7 @@ namespace HUD
             if(!Demand() && events.empty() && !(command&2)){RestoreAll();return;}
             if(!captured && !DiscoverRoot(0,replaced))return;force=force || replaced;
             const auto regionCount=regions.size();
-            const bool removedRegions=!events.empty() && PruneRegions();
+            const bool removedRegions=(retiredSource || !events.empty()) && PruneRegions();
             RegisterVisualSources(events);
             if(!Demand() && !(command&2)){RestoreAll();return;}
             if(command&2){LoadRegions(true);MaintainLayouts();Export();ResetCache();LoadRegions(true);force=true;}
@@ -1324,11 +1355,78 @@ namespace HUD
                 (preset==UI::PresetCount && !watchVisuals.load(std::memory_order_acquire)))return false;
             const DWORD thread=uiThread.load();return !thread || thread==GetCurrentThreadId();
         }
+        bool AcceptVisualSource(void* source,bool gameObject,bool subtree)
+        {
+            // Awake can establish new scopes at render.
+            if(!mainTransform || pendingPage.load(std::memory_order_acquire))return true;
+            auto* owner=gameObject?source:api.owner(source,nullptr);
+            auto* target=owner?api.transform(owner,nullptr):nullptr;
+            std::array<void*,49> ancestors;
+            auto* t=target;
+            bool knownRegion=false,canvasCandidate=false;
+            for(size_t depth=0;t && depth<ancestors.size();++depth,t=api.parent(t,nullptr))
+            {
+                ancestors[depth]=t;
+                if(externalHudRoots.count(t))return true;
+                knownRegion=knownRegion || activeHudRoots.count(t);
+                if(t==mainTransform)
+                {
+                    if(knownRegion)return true;
+                    const auto path=Path(target,mainTransform);
+                    if(Forbidden(path))return false;
+                    for(const auto& region:regions)if(Within(path,region.path) && RegionNeeded(region))
+                    {
+                        const auto suffix=path.begin()+region.path.size();
+                        const auto levels=static_cast<size_t>(std::count(suffix,path.end(),'/'));
+                        if(levels<=depth)activeHudRoots.insert(ancestors[levels]);
+                        return true;
+                    }
+                    // Serialized HUD slots can be populated after Awake. Let the
+                    // normal binding resolver inspect events under those exact owners.
+                    if(api.resolve(pageId,nullptr)!=pageToken)return false;
+                    for(size_t i=0;i<Bindings().size();++i)
+                    {
+                        const auto& binding=Bindings()[i];
+                        auto* value=BindingValue(pageToken,i);
+                        if(!value)continue;
+                        auto* go=binding.gameObject?value:api.owner(value,nullptr);
+                        auto* anchor=go?api.transform(go,nullptr):nullptr;
+                        if(anchor && binding.child)anchor=Relative(anchor,binding.child);
+                        if(anchor && std::find(ancestors.begin(),ancestors.begin()+depth,anchor)!=ancestors.begin()+depth)return true;
+                    }
+                    canvasCandidate=true;break;
+                }
+                if(t==pagesTransform || t==canvasTransformToken)
+                {
+                    canvasCandidate=true;
+                    if(subtree && depth && (settings->scale!=1 || (effectiveMask&QuestTrackingMask)) &&
+                        Name(ancestors[depth-1])=="InLevelMapPage")canvasCandidate=false;
+                    break;
+                }
+            }
+            // Unknown prefab roots may host quest types without a dedicated
+            // callback. Only a positive typed probe can schedule HUD discovery.
+            if(canvasCandidate && subtree && target && (settings->scale!=1 || (effectiveMask&QuestTrackingMask)))
+            {
+                const int object=Id(owner),transform=Id(target);
+                const auto& checked=QuestProbeCache(object);
+                if(checked.probe.object==object && checked.probe.token==owner && checked.probe.transform==transform &&
+                    (!checked.source || api.resolve(checked.source,nullptr)==checked.sourceToken))return false;
+                auto [entry,inserted]=queuedQuestProbes.try_emplace(object,owner);
+                if(inserted || entry->second!=owner)
+                {
+                    entry->second=owner;pendingQuestProbes.push_back({object,transform,owner});
+                }
+            }
+            return false;
+        }
         bool QueueVisual(void* component,UI::Preset preset=UI::PresetCount,const char* type=nullptr,bool subtree=false,bool gameObject=false,bool playback=false)
         {
             if(!component || !CanQueueVisual(preset))return false;
             bool queued=false;
             try{Guard([&]{
+                if(preset==UI::PresetCount && !AcceptVisualSource(component,gameObject,subtree))
+                {checkSourcesAfterFilter=true;return;}
                 const int id=Id(component);if(!id)return;
                 std::lock_guard<std::mutex> lock(visualMutex);
                 const VisualEvent event{id,component,preset,type,subtree,gameObject,playback};
@@ -1365,7 +1463,7 @@ namespace HUD
             Guard([&]{
                 // Both effect owners store the mounted GameObject at 0x20 in both 7.2 builds.
                 auto* instance=*reinterpret_cast<void**>(static_cast<unsigned char*>(effect)+0x20);
-                queued=QueueVisual(instance,UI::PresetCount,nullptr,true,true,playback);
+                if(instance){QueueVisual(instance,UI::PresetCount,nullptr,true,true,playback);queued=true;}
             });
             return queued;
         }

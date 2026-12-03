@@ -32,7 +32,7 @@ namespace HUD
     {
         // The referenced MonoInLevelMainPage fields have the same offsets in both 7.2 builds.
         static const std::vector<Binding> values={
-            {UI::MiniMap,0x78,false},{UI::Team,0x70,false},{UI::QuestTracking,0x2E0,false},{UI::SkillControls,0x2D8,false},
+            {UI::MiniMap,0x78,false},{UI::Team,0x70,false},{UI::QuestTracking,0x2E0,false,nullptr,"MonoQuestHintText"},{UI::SkillControls,0x2D8,false},
             {UI::QuestTracking,0x490,false,nullptr,"SimpleText"},{UI::QuestTracking,0x1D0,false,nullptr,"MonoReturnToQuestBtn"},
             {UI::ChatButton,0x3B8,true,"Content/Title/Key_PC/ChatIcon"},{UI::ChatButton,0x3B8,true,"Content/ActionButton_PS/Key_PS4"},
             {UI::ChatPanel,0x3B8,true,"Content/ScrollView"},{UI::ChatPanel,0x3B8,true,"Content/ImgBg"},
@@ -44,7 +44,7 @@ namespace HUD
             {UI::PlayerHealthStatus,0x48,false,"HPBarContainer"},{UI::PlayerHealthStatus,0x48,false,"HPBarCustomLevelContainer"},
             {UI::PlayerHealthStatus,0x48,false,"Layout"},{UI::PlayerHealthStatus,0x48,false,"SPBar"},{UI::PlayerHealthStatus,0x48,false,"SPBarV2"},{UI::PlayerHealthStatus,0x48,false,"ClimateBar"},
             {UI::QuestButton,0xD8,false},{UI::SnezhnayaIcon,0x80,true,"GrpFactor/GrpSituationButton/SituationButton_SnezhnayaBook(Clone)"},
-            {UI::Interaction,0x1F8,false},{UI::Ping,0x218,false},{UI::MiliastraEntrance,0x1B8,false},{UI::MiliastraEntrance,0x1C0,false},{UI::ElementalSight,0x370,false}
+            {UI::Interaction,0x1F8,false,nullptr,"MonoInteePanel"},{UI::Ping,0x218,false},{UI::MiliastraEntrance,0x1B8,false},{UI::MiliastraEntrance,0x1C0,false},{UI::ElementalSight,0x370,false}
         };return values;
     }
     const std::vector<Region>& FixedRegions()
@@ -82,9 +82,6 @@ namespace HUD
     bool ValidRegion(const std::string& path,UI::Preset preset)
     {
         if(Forbidden(path) || path=="GrpMainPage" || preset==UI::AllMainUi)return false;
-        // These regions are accepted only after Engine checks the serialized
-        // MonoQuestHintText / MonoInteePanel component, not a prefab name.
-        if(preset==UI::QuestTracking || preset==UI::Interaction)return true;
         for(const auto& region:FixedRegions())if(region.preset==preset && Within(path,region.path))return true;
         // Other top-right entries are typed serialized fields, but their region
         // must still be inside the reviewed top-panel namespace.
