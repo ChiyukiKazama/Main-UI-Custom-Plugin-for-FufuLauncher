@@ -68,7 +68,23 @@ namespace HUD
         BoolSet originalEffectPlay=nullptr;
         AddOptionFn originalDialogAdd=nullptr,originalPickupAdd=nullptr;
         PrefabFn originalPrefabInstance=nullptr;
-        struct VisualEvent {int id;void* token;UI::Preset preset;const char* type=nullptr;bool subtree=false,gameObject=false,playback=false;};
+        struct VisualEvent
+        {
+            int id;
+            void* token;
+            UI::Preset preset;
+            const char* type=nullptr;
+            bool subtree=false,gameObject=false,playback=false;
+            bool operator==(const VisualEvent& other) const
+            {
+                return id==other.id && token==other.token && preset==other.preset && type==other.type &&
+                    subtree==other.subtree && gameObject==other.gameObject && playback==other.playback;
+            }
+        };
+        struct VisualEventHash
+        {
+            size_t operator()(const VisualEvent& event) const noexcept {return std::hash<int>{}(event.id);}
+        };
         struct QuestProbe {int object=0,transform=0;void* token=nullptr;};
         struct QuestProbeResult {QuestProbe probe;int source=0;void* sourceToken=nullptr;};
         constexpr size_t VisualEventBudget=512,QuestProbeBudget=4;
@@ -76,8 +92,8 @@ namespace HUD
         std::unordered_map<int,void*> queuedQuestProbes;
         std::array<QuestProbeResult,4096> checkedQuestProbes{};
         std::mutex visualMutex;
-        std::unordered_map<int,VisualEvent> visualEvents;
-        std::deque<int> visualOrder,typedVisualOrder;
+        std::unordered_set<VisualEvent,VisualEventHash> visualEvents;
+        std::deque<VisualEvent> visualOrder,typedVisualOrder;
         std::atomic<bool> watchVisuals{false},haveVisualEvents{false};
         std::atomic<int> pendingPage{0};
         std::atomic<unsigned> commands{0};
@@ -619,26 +635,28 @@ namespace HUD
             const bool maskHost=MaskHost(object,transform);
             return UiComponent(object,maskHost,"SmoothMask")==node.smoothMaskToken && UiComponent(object,maskHost,"RectMask2D")==node.rectMaskToken;
         }
-        void DiscoverRegion(const Region& region,bool refresh=false,bool descendants=true,void* knownTransform=nullptr,bool playback=false,bool structuralProbe=false)
+        // The caller can only reuse a complete scan of a concrete transform.
+        int DiscoverRegion(const Region& region,bool refresh=false,bool descendants=true,void* knownTransform=nullptr,bool playback=false,bool structuralProbe=false)
         {
             const Region* scope=nullptr;
             for(const auto& candidate:regions)if(candidate.transform && Within(region.path,candidate.path)){scope=&candidate;break;}
             const int anchorId=scope?scope->object:rootId,anchorTransformId=scope?scope->transform:rootTransformId;
             const std::string scopePath=scope?scope->path:std::string{};
-            if(scope && Resolve(scope->object)!=scope->token)return;
+            if(scope && Resolve(scope->object)!=scope->token)return 0;
             auto* anchorTransform=Resolve(anchorTransformId);
             const auto relative=scope?(region.path==scopePath?std::string{}:region.path.substr(scopePath.size()+1)):region.path;
             auto* transform=knownTransform?knownTransform:(relative.empty()?anchorTransform:Relative(anchorTransform,relative));
             if(!refresh)attempted.insert(region.path);
-            if(!transform)return;
+            if(!transform)return 0;
             struct Item{void* transform;std::string path;unsigned depth;};
             std::vector<Item> work{{transform,region.path,0}};std::unordered_set<int> visited;
-            bool complete=true;
+            bool complete=true,allDescendants=true;
             while(!work.empty() && visited.size()<NodeLimit)
             {
                 auto item=std::move(work.back());work.pop_back();const int transformId=Id(item.transform);
-                if(!transformId || !visited.insert(transformId).second || (!refresh && Covered(item.path)))continue;
-                auto* object=api.owner(item.transform,nullptr);if(!object)continue;
+                if(!transformId || !visited.insert(transformId).second || (!refresh && Covered(item.path)))
+                {allDescendants=false;continue;}
+                auto* object=api.owner(item.transform,nullptr);if(!object){allDescendants=false;continue;}
                 const int objectId=Id(object);
                 if(!nodes.count(transformId))
                 {
@@ -668,7 +686,7 @@ namespace HUD
                     int current=transformId;
                     for(unsigned depth=0;current && current!=anchorTransformId && depth<48;++depth)
                     {const int parent=Parent(current);node.chain.push_back({current,parent});current=parent;}
-                    if(current!=anchorTransformId)continue;
+                    if(current!=anchorTransformId){allDescendants=false;continue;}
                 }
                 if((effectiveMask&KeyHintsMask) && (node.match.presets&KeyHintAreas))
                 {
@@ -679,7 +697,7 @@ namespace HUD
                     node.match.presets=(node.match.presets&~KeyHintsMask)|(hint.isHint?KeyHintsMask:0);
                 }
                 Node& cached=sameNode?node:(nodes[transformId]=std::move(fresh));
-                if(!cached.match.presets)continue;
+                if(!cached.match.presets){allDescendants=false;continue;}
                 bool minimalDrawingCache=false;
                 if(!(cached.match.presets&effectiveMask) && !CustomVisibilityOverlaps(cached.path))
                 {
@@ -720,25 +738,28 @@ namespace HUD
                 cached.minimalDrawingCache=minimalDrawingCache;
                 if(!descendants)continue;
                 const int count=api.count(item.transform,nullptr);
-                if(item.depth>=32 || count<0 || count>1024)continue;
+                if(count==0)continue;
+                if(item.depth>=32 || count<0 || count>1024){allDescendants=false;continue;}
                 for(int i=0;i<count;++i)
                 {
                     auto* child=api.child(item.transform,i,nullptr);const int id=Id(child);
-                    if(!child)continue;
+                    if(!child){allDescendants=false;continue;}
                     resolved.Store(id,child);parents.Store(id,transformId);
                     work.push_back({child,item.path+"/"+Name(child),item.depth+1});
                 }
             }
-            if(!refresh && descendants && complete && work.empty() && records.size()<RecordLimit)covered.insert(region.path);
+            const bool finished=descendants && complete && work.empty() && records.size()<RecordLimit;
+            if(!refresh && finished)covered.insert(region.path);
+            return finished && allDescendants?Id(transform):0;
         }
-        void EnsureRegions()
+        void EnsureRegions(std::unordered_map<int,std::string>& scanned)
         {
             for(const auto& region:regions)
             {
                 if(!RegionNeeded(region) || Covered(region.path) || attempted.count(region.path))continue;
                 bool nested=false;
                 for(const auto& other:regions)if(other.path!=region.path && RegionNeeded(other) && Within(region.path,other.path)){nested=true;break;}
-                if(!nested)DiscoverRegion(region);
+                if(!nested)if(const int transform=DiscoverRegion(region))scanned.emplace(transform,region.path);
             }
         }
         void RegisterVisualSources(const std::vector<VisualEvent>& events)
@@ -836,7 +857,7 @@ namespace HUD
                 }
             }
         }
-        bool DiscoverVisuals(const std::vector<VisualEvent>& events)
+        bool DiscoverVisuals(const std::vector<VisualEvent>& events,const std::unordered_map<int,std::string>& scanned)
         {
             const bool probeQuest=settings->scale!=1 || (effectiveMask&QuestTrackingMask);
             if(events.empty() && (!probeQuest || pendingQuestProbes.empty()))return false;
@@ -962,6 +983,7 @@ namespace HUD
                 }
                 else request(path,transformId,event.subtree,event.playback);
             }
+            const auto registeredRegionCount=regions.size();
             // The typed lifecycle events register immediately. Only the fallback
             // for unknown prefab roots shares this work across render passes.
             for(size_t i=0;probeQuest && i<QuestProbeBudget && !pendingQuestProbes.empty();++i)
@@ -995,6 +1017,21 @@ namespace HUD
             // explicit prefab/effect/row events may fill a changed small subtree.
             for(const auto& entry:requests)
             {
+                if(!scanned.empty() && regions.size()==registeredRegionCount)
+                {
+                    int transform=entry.transform;
+                    bool alreadyScanned=false;
+                    for(unsigned depth=0;transform && depth<=32;++depth,transform=Parent(transform))
+                    {
+                        const auto scan=scanned.find(transform);
+                        if(scan==scanned.end() || !Within(entry.path,scan->second))continue;
+                        const auto node=nodes.find(entry.transform);
+                        alreadyScanned=node!=nodes.end() && node->second.path==entry.path &&
+                            Resolve(entry.transform)==node->second.transformToken;
+                        break;
+                    }
+                    if(alreadyScanned)continue;
+                }
                 int ancestor=Parent(entry.transform);
                 bool coveredByRequest=false;
                 for(unsigned depth=0;ancestor && depth<48;++depth,ancestor=Parent(ancestor))
@@ -1424,16 +1461,17 @@ namespace HUD
         {
             if(!haveVisualEvents.load(std::memory_order_acquire))return;
             std::lock_guard<std::mutex> lock(visualMutex);
-            auto drain=[&](std::deque<int>& order,size_t budget,bool typed){
+            auto drain=[&](std::deque<VisualEvent>& order,size_t budget){
                 while(budget-- && !order.empty())
                 {
-                    const auto it=visualEvents.find(order.front());order.pop_front();
-                    if(it==visualEvents.end() || (it->second.preset!=UI::PresetCount)!=typed)continue;
-                    events.push_back(it->second);visualEvents.erase(it);
+                    const auto& event=order.front();
+                    events.push_back(event);
+                    visualEvents.erase(event);
+                    order.pop_front();
                 }
             };
-            drain(typedVisualOrder,typedVisualOrder.size(),true);
-            drain(visualOrder,VisualEventBudget,false);
+            drain(typedVisualOrder,typedVisualOrder.size());
+            drain(visualOrder,VisualEventBudget);
             if(visualEvents.empty()){visualOrder.clear();haveVisualEvents.store(false,std::memory_order_release);}
         }
         void Update()
@@ -1496,8 +1534,9 @@ namespace HUD
                 }
             }
             if(force || uiChanged || scopedLayoutChange || !events.empty())LoadRegions();
-            if(force || uiChanged || scopedLayoutChange || removedRegions || regionCount!=regions.size())EnsureRegions();
-            const bool visualsChanged=DiscoverVisuals(events);
+            std::unordered_map<int,std::string> scanned;
+            if(force || uiChanged || scopedLayoutChange || removedRegions || regionCount!=regions.size())EnsureRegions(scanned);
+            const bool visualsChanged=DiscoverVisuals(events,scanned);
             DiscoverPendingStructure();
             if(!force && !uiChanged && !scopedLayoutChange && !visualsChanged && !removedRegions && added.empty() && regionCount==regions.size())return;
             if(!force && !uiChanged && !restored && !scopedLayoutChange && !LayoutDemand())
@@ -1623,24 +1662,12 @@ namespace HUD
                 const int id=Id(component);if(!id)return;
                 std::lock_guard<std::mutex> lock(visualMutex);
                 const VisualEvent event{id,component,preset,type,subtree,gameObject,playback};
-                auto [it,inserted]=visualEvents.try_emplace(id,event);
+                // Distinct sources or scan modes must survive until discovery.
+                auto [it,inserted]=visualEvents.insert(event);
                 if(inserted)
                 {
-                    (preset==UI::PresetCount?visualOrder:typedVisualOrder).push_back(id);
-                }
-                else
-                {
-                    auto& existing=it->second;
-                    const bool wasTyped=existing.preset!=UI::PresetCount;
-                    if(existing.token!=component)existing=event;
-                    else
-                    {
-                        existing.subtree|=subtree;
-                        existing.playback=existing.playback && playback;
-                        if(preset!=UI::PresetCount){existing.preset=preset;existing.type=type;}
-                    }
-                    if(wasTyped!=(existing.preset!=UI::PresetCount))
-                        (wasTyped?visualOrder:typedVisualOrder).push_back(id);
+                    try{(preset==UI::PresetCount?visualOrder:typedVisualOrder).push_back(event);}
+                    catch(...){visualEvents.erase(it);throw;}
                 }
                 haveVisualEvents.store(true,std::memory_order_release);queued=true;
             });}catch(...){}
