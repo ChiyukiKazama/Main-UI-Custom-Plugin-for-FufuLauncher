@@ -7,6 +7,13 @@ namespace Native
 {
     struct Method { uintptr_t rva; const char* bytes; };
 
+    // Serialized HUD owners shared by the two verified 7.2 builds.
+    namespace Combat72
+    {
+        constexpr size_t ActivePanel=0x48, FirstSlotKey=0x200, LastSlotKey=0x288;
+        constexpr size_t TeamPcGroup=0x150, TeamPrefabPlugin=0x128, PrefabSlots=0x18;
+    }
+
     struct Profile
     {
         const wchar_t* executableName;
@@ -51,9 +58,23 @@ namespace Native
         Method QuestEnable;
         Method InteeDialogAdd;
         Method InteePickupAdd;
-        Method QuestTraceTick;
+        Method QuestOwnerReady;
         Method InteeKeyRefresh;
         Method InteeSwitchKeyRefresh;
+        Method CanvasRegistry;
+        Method ClipRegistry;
+        Method QuestContextInit;
+        size_t questOwnerField,questContextField;
+        Method SmoothEnable;
+        Method SmoothDisable;
+        Method SmoothParent;
+        Method SmoothCanvas;
+        Method RectEnable;
+        Method RectDisable;
+        Method RectParent;
+        Method RectCanvas;
+        Method SetTransformParent;
+        Method BindSkillKey, TeamPadKey, MountedPrefab, TeamAcquire, SkillAwake;
 
         constexpr bool MatchesFingerprint(uint32_t actualTimestamp, uint32_t actualImageSize) const
         {
@@ -105,9 +126,27 @@ namespace Native
         {0xABC9AC0, "56 57 48 83 EC 28 48 89 CE 80 3D 88 85 C3 FA 00 0F 85 33 01 00 00 8B 86 D0 00 00 00 83 C0 FE 83"}, // QuestEnable
         {0xCF18CA0, "56 48 83 EC 20 41 89 D0 48 89 CA 80 3D 56 73 92 F8 00 75 76 48 8B 4A 20 45 85 C0 78 26 48 85 C9"}, // InteeDialogAdd
         {0xCF19350, "56 48 83 EC 20 41 89 D0 48 89 CA 80 3D AE 6C 92 F8 00 75 76 48 8B 4A 28 45 85 C0 78 26 48 85 C9"}, // InteePickupAdd
-        {0x87746B0, "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18 01 00 00 48 8D AC 24 80 00 00 00 0F 29 BD 80 00"}, // QuestTraceTick
+        {0xAF1BF40, "41 57 41 56 41 54 56 57 55 53 48 81 EC 60 01 00 00 48 89 CE 0F 57 C0 0F 29 84 24 50 01 00 00 0F"}, // QuestOwnerReady
         {0xCF18340, "41 56 56 57 53 48 83 EC 28 48 89 CE 80 3D B1 7C 92 F8 00 0F 85 1A 02 00 00 48 8B 46 50 48 85 C0"}, // InteeKeyRefresh
         {0xCF18ED0, "56 57 53 48 83 EC 30 48 89 CF 80 3D 35 71 92 F8 00 0F 85 BF 00 00 00 48 8B 77 68 48 85 F6 74 64"}, // InteeSwitchKeyRefresh
+        {0x1A3212E0, "56 48 83 EC 20 48 8B 05 14 A3 54 EB 48 8B B0 10 1E 00 00 48 85 F6 75 25 48 8B 0D 91 77 56 EB E8"}, // CanvasRegistry
+        {0x1A302620, "56 57 48 83 EC 28 48 8B 05 D3 8F 56 EB 48 8B B0 00 1A 00 00 48 85 F6 75 3F 48 8B 0D 70 60 58 EB"}, // ClipRegistry
+        {0x9988760, "56 57 48 83 EC 28 49 89 D0 48 89 CE 80 3D 78 08 EA FB 00 0F 85 A8 00 00 00 4D 85 C0 0F 84 C7 00"}, // QuestContextInit
+        0x18,0x38,
+        {0x1A335F40, "56 57 48 83 EC 28 48 89 CE C6 81 30 01 00 00 01 E8 7B CB FF FF 48 8B 05 A4 56 53 EB 48 8B B8 10"}, // SmoothEnable
+        {0x1A335FD0, "56 57 48 83 EC 28 48 89 CE E8 F2 CA FF FF 48 8B 05 1B 56 53 EB 48 8B B8 10 1E 00 00 48 85 FF 75"}, // SmoothDisable
+        {0x1A336150, "56 57 48 83 EC 28 48 89 CE 48 8B B9 38 01 00 00 48 C7 81 38 01 00 00 00 00 00 00 E8 D0 FF 12 E7"}, // SmoothParent
+        {0x1A336050, "56 57 48 83 EC 28 48 89 CE 48 8B B9 38 01 00 00 48 C7 81 38 01 00 00 00 00 00 00 E8 D0 00 13 E7"}, // SmoothCanvas
+        {0x1A318D60, "56 57 53 48 83 EC 20 48 89 CE C6 41 30 01 48 8B 05 8B 28 55 EB 48 8B B8 00 1A 00 00 48 85 FF 75"}, // RectEnable
+        {0x1A318DF0, "56 57 53 48 83 EC 20 48 8B 79 28 48 85 FF 0F 84 EB 00 00 00 48 89 CE 44 8B 47 30 45 85 C0 7E 38"}, // RectDisable
+        {0x1A3199F0, "C6 41 30 01 C3 66 66 2E 0F 1F 84 00 00 00 00 00 48 C7 41 58 00 00 00 00 C6 41 30 01 C3 0F 1F 00"}, // RectParent
+        {0x1A319A00, "48 C7 41 58 00 00 00 00 C6 41 30 01 C3 0F 1F 00 48 83 EC 28 48 85 C9 74 09 48 83 C4 28 E9 9E A1"}, // RectCanvas
+        {0x1448450, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F2 48 8B D9 45 84 C0 74 16 48 85 C9 74 68 E8"}, // SetTransformParent
+        {0x11953D00, "41 56 56 57 53 48 83 EC 28 4C 89 C7 49 89 D6 48 89 CB 80 3D B1 50 EF F3 00 0F 85 9D 00 00 00 49"}, // BindSkillKey
+        {0xE76BD20, "56 57 48 83 EC 28 48 89 CE 80 3D A9 BF 43 F7 00 0F 84 91 00 00 00 80 3D 4D 52 08 F7 00 0F 85 A2"}, // TeamPadKey
+        {0xCF4DC10, "48 83 EC 28 41 89 D0 48 89 CA 80 3D 3B 50 8D F8 00 75 2E 45 85 C0 78 22 48 8B 42 18 48 85 C0 74"}, // MountedPrefab
+        {0xF52BA30, "56 57 48 83 EC 28 48 89 CA 80 3D 6D 6D 32 F6 00 75 76 48 8B 4A 40 48 85 C9 0F 84 8E 00 00 00 83"}, // TeamAcquire
+        {0x1197E150, "56 57 48 83 EC 28 48 89 CE 80 3D BD 0C ED F3 00 0F 85 5D 03 00 00 48 89 F1 E8 82 6B AE EF 48 85"}, // SkillAwake
     };
 
     // SHA256: b3001fc110b63e0e0ce24a77386e71d0eefaffaae244ea0c72645a659cb5ea6e
@@ -153,9 +192,27 @@ namespace Native
         {0xABCEC00, "56 57 48 83 EC 28 48 89 CE 80 3D BD 18 C2 FA 00 0F 85 33 01 00 00 8B 86 D0 00 00 00 83 C0 FE 83"}, // QuestEnable
         {0xCF21000, "56 48 83 EC 20 41 89 D0 48 89 CA 80 3D 25 F5 8A F8 00 75 76 48 8B 4A 20 45 85 C0 78 26 48 85 C9"}, // InteeDialogAdd
         {0xCF21380, "56 48 83 EC 20 41 89 D0 48 89 CA 80 3D AA F1 8A F8 00 75 76 48 8B 4A 28 45 85 C0 78 26 48 85 C9"}, // InteePickupAdd
-        {0x8779D20, "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC 18 01 00 00 48 8D AC 24 80 00 00 00 0F 29 BD 80 00"}, // QuestTraceTick
+        {0xAF1F070, "41 57 41 56 41 54 56 57 55 53 48 81 EC 60 01 00 00 48 89 CE 0F 57 C0 0F 29 84 24 50 01 00 00 0F"}, // QuestOwnerReady
         {0xCF20800, "41 56 56 57 53 48 83 EC 28 48 89 CE 80 3D 1E FD 8A F8 00 0F 85 1A 02 00 00 48 8B 46 50 48 85 C0"}, // InteeKeyRefresh
         {0xCF1FE50, "56 57 53 48 83 EC 30 48 89 CF 80 3D CE 06 8B F8 00 0F 85 BF 00 00 00 48 8B 77 68 48 85 F6 74 64"}, // InteeSwitchKeyRefresh
+        {0x1A353440, "56 48 83 EC 20 48 8B 05 34 80 51 EB 48 8B B0 50 1E 00 00 48 85 F6 75 25 48 8B 0D 69 56 53 EB E8"}, // CanvasRegistry
+        {0x1A334710, "56 57 48 83 EC 28 48 8B 05 63 6D 53 EB 48 8B B0 A0 19 00 00 48 85 F6 75 3F 48 8B 0D 88 3F 55 EB"}, // ClipRegistry
+        {0x998EF60, "56 57 48 83 EC 28 49 89 D0 48 89 CE 80 3D 29 45 E9 FB 00 0F 85 A8 00 00 00 4D 85 C0 0F 84 C7 00"}, // QuestContextInit
+        0x28,0x40,
+        {0x1A368080, "56 57 48 83 EC 28 48 89 CE C6 81 30 01 00 00 01 E8 6B CB FF FF 48 8B 05 E4 33 50 EB 48 8B B8 50"}, // SmoothEnable
+        {0x1A368110, "56 57 48 83 EC 28 48 89 CE E8 E2 CA FF FF 48 8B 05 5B 33 50 EB 48 8B B8 50 1E 00 00 48 85 FF 75"}, // SmoothDisable
+        {0x1A368290, "56 57 48 83 EC 28 48 89 CE 48 8B B9 38 01 00 00 48 C7 81 38 01 00 00 00 00 00 00 E8 90 EE 0F E7"}, // SmoothParent
+        {0x1A368190, "56 57 48 83 EC 28 48 89 CE 48 8B B9 38 01 00 00 48 C7 81 38 01 00 00 00 00 00 00 E8 90 EF 0F E7"}, // SmoothCanvas
+        {0x1A34AE30, "56 57 53 48 83 EC 20 48 89 CE C6 41 30 01 48 8B 05 3B 06 52 EB 48 8B B8 A0 19 00 00 48 85 FF 75"}, // RectEnable
+        {0x1A34AEC0, "56 57 53 48 83 EC 20 48 8B 79 28 48 85 FF 0F 84 EB 00 00 00 48 89 CE 44 8B 47 28 45 85 C0 7E 38"}, // RectDisable
+        {0x1A34BAC0, "C6 41 30 01 C3 66 66 2E 0F 1F 84 00 00 00 00 00 48 C7 41 58 00 00 00 00 C6 41 30 01 C3 0F 1F 00"}, // RectParent
+        {0x1A34BAD0, "48 C7 41 58 00 00 00 00 C6 41 30 01 C3 0F 1F 00 48 83 EC 28 48 85 C9 74 09 48 83 C4 28 E9 6E A3"}, // RectCanvas
+        {0x1449450, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F2 48 8B D9 45 84 C0 74 16 48 85 C9 74 68 E8"}, // SetTransformParent
+        {0x1195EE50, "41 56 56 57 53 48 83 EC 28 4C 89 C7 49 89 D6 48 89 CB 80 3D B9 49 F0 F3 00 0F 85 9D 00 00 00 49"}, // BindSkillKey
+        {0xE77A9D0, "56 57 48 83 EC 28 48 89 CE 80 3D 49 D3 42 F7 00 0F 84 91 00 00 00 80 3D 2A A7 09 F7 00 0F 85 A2"}, // TeamPadKey
+        {0xCF56C20, "48 83 EC 28 41 89 D0 48 89 CA 80 3D 21 0D 88 F8 00 75 2E 45 85 C0 78 22 48 8B 42 18 48 85 C0 74"}, // MountedPrefab
+        {0xF533C10, "56 57 48 83 EC 28 48 89 CA 80 3D E8 4D 33 F6 00 75 76 48 8B 4A 40 48 85 C9 0F 84 8E 00 00 00 83"}, // TeamAcquire
+        {0x11989E00, "56 57 48 83 EC 28 48 89 CE 80 3D 41 DC E8 F3 00 0F 85 5D 03 00 00 48 89 F1 E8 D2 BE AD EF 48 85"}, // SkillAwake
     };
 
     constexpr wchar_t FoldAscii(wchar_t value)

@@ -2,5 +2,5 @@
   "upxVersion": "5.0.2",
   "upxUrl": "https://github.com/upx/upx/releases/download/v5.0.2/upx-5.0.2-win64.zip",
   "upxSHA256": "1cff6d6ee01c404d4a1ae56003056bd4cfa28d0a5cea1d0950daaf872a4facc9",
-  "safeLoadSourcesSHA256": "c575ea55ed1047826437bbf1bbe25183e020dd1eb128896b8feaa1bf80e789a5"
+  "safeLoadSourcesSHA256": "b1e655e534d6490272a30e598be9a17ebf308a92cd831f9857a8c1fbb3f3b6fc"
 }
