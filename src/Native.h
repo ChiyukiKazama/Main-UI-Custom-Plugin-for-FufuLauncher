@@ -75,6 +75,7 @@ namespace Native
         Method RectCanvas;
         Method SetTransformParent;
         Method BindSkillKey, TeamPadKey, MountedPrefab, TeamAcquire, SkillAwake;
+        Method TypeFromName, DrawingComponentsInChildren, ComponentOfType;
 
         constexpr bool MatchesFingerprint(uint32_t actualTimestamp, uint32_t actualImageSize) const
         {
@@ -147,6 +148,9 @@ namespace Native
         {0xCF4DC10, "48 83 EC 28 41 89 D0 48 89 CA 80 3D 3B 50 8D F8 00 75 2E 45 85 C0 78 22 48 8B 42 18 48 85 C0 74"}, // MountedPrefab
         {0xF52BA30, "56 57 48 83 EC 28 48 89 CA 80 3D 6D 6D 32 F6 00 75 76 48 8B 4A 40 48 85 C9 0F 84 8E 00 00 00 83"}, // TeamAcquire
         {0x1197E150, "56 57 48 83 EC 28 48 89 CE 80 3D BD 0C ED F3 00 0F 85 5D 03 00 00 48 89 F1 E8 82 6B AE EF 48 85"}, // SkillAwake
+        {0x7204800, "55 41 57 41 56 41 54 56 57 53 48 83 EC 40 48 8D 6C 24 40 48 C7 45 F0 FE FF FF FF 49 89 CF 80 3D CC 7B 97 FE 00 0F 84 AA"}, // TypeFromName
+        {0x1A20F270, "48 83 EC 38 44 88 44 24 20 48 C7 44 24 30 00 00 00 00 C6 44 24 28 00 45 31 C0 41 B1 01 E8 DE 48 25 E7 90 48 83 C4 38 C3"}, // DrawingComponentsInChildren
+        {0x14636A0, "48 89 5C 24 10 57 48 83 EC 50 48 8B F9 48 85 D2 75 04 33 DB EB 0B 48 8B CA E8 72 7A 05 FF 48 8B"}, // ComponentOfType
     };
 
     // SHA256: b3001fc110b63e0e0ce24a77386e71d0eefaffaae244ea0c72645a659cb5ea6e
@@ -213,6 +217,9 @@ namespace Native
         {0xCF56C20, "48 83 EC 28 41 89 D0 48 89 CA 80 3D 21 0D 88 F8 00 75 2E 45 85 C0 78 22 48 8B 42 18 48 85 C0 74"}, // MountedPrefab
         {0xF533C10, "56 57 48 83 EC 28 48 89 CA 80 3D E8 4D 33 F6 00 75 76 48 8B 4A 40 48 85 C9 0F 84 8E 00 00 00 83"}, // TeamAcquire
         {0x11989E00, "56 57 48 83 EC 28 48 89 CE 80 3D 41 DC E8 F3 00 0F 85 5D 03 00 00 48 89 F1 E8 D2 BE AD EF 48 85"}, // SkillAwake
+        {0x72040A0, "55 41 57 41 56 41 54 56 57 53 48 83 EC 40 48 8D 6C 24 40 48 C7 45 F0 FE FF FF FF 49 89 CF 80 3D 17 8A 97 FE 00 0F 84 AA"}, // TypeFromName
+        {0x1A241530, "48 83 EC 38 44 88 44 24 20 48 C7 44 24 30 00 00 00 00 C6 44 24 28 00 45 31 C0 41 B1 01 E8 1E 36 22 E7 90 48 83 C4 38 C3"}, // DrawingComponentsInChildren
+        {0x14646A0, "48 89 5C 24 10 57 48 83 EC 50 48 8B F9 48 85 D2 75 04 33 DB EB 0B 48 8B CA E8 12 79 05 FF 48 8B"}, // ComponentOfType
     };
 
     constexpr wchar_t FoldAscii(wchar_t value)

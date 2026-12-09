@@ -49,6 +49,9 @@ namespace HUD
         using RegistryFn=void*(__fastcall*)(void*);
         struct Api
         {
+            NamedFn componentOfType=nullptr;
+            ObjectFn typeFromName=nullptr;
+            void* (__fastcall* drawingComponentsInChildren)(void*,void*,bool,void*)=nullptr;
             RegistryFn canvasRegistry=nullptr,clipRegistry=nullptr;
             StringFn stringNew=nullptr;ObjectFn find=nullptr,transform=nullptr,owner=nullptr,parent=nullptr,name=nullptr;
             IdFn id=nullptr,count=nullptr;ResolveFn resolve=nullptr;NamedFn component=nullptr,childPath=nullptr;ChildFn child=nullptr;
@@ -84,23 +87,19 @@ namespace HUD
             bool subtree=false,gameObject=false,playback=false;
             int rowId=0;
             void* rowToken=nullptr;
+            bool drawingsOnly=false;
             bool operator==(const VisualEvent& other) const
             {
                 return id==other.id && token==other.token && preset==other.preset && type==other.type &&
                     subtree==other.subtree && gameObject==other.gameObject && playback==other.playback &&
-                    rowId==other.rowId && rowToken==other.rowToken;
+                    rowId==other.rowId && rowToken==other.rowToken && drawingsOnly==other.drawingsOnly;
             }
         };
         struct VisualEventHash
         {
             size_t operator()(const VisualEvent& event) const noexcept {return std::hash<int>{}(event.rowId?event.rowId:event.id);}
         };
-        struct QuestProbe {int object=0,transform=0;void* token=nullptr;};
-        struct QuestProbeResult {QuestProbe probe;int source=0;void* sourceToken=nullptr;};
-        constexpr size_t VisualEventBudget=512,QuestProbeBudget=4;
-        std::deque<QuestProbe> pendingQuestProbes;
-        std::unordered_map<int,void*> queuedQuestProbes;
-        std::array<QuestProbeResult,4096> checkedQuestProbes{};
+        constexpr size_t VisualEventBudget=512;
         std::mutex visualMutex;
         std::unordered_set<VisualEvent,VisualEventHash> visualEvents;
         std::deque<VisualEvent> visualOrder,typedVisualOrder;
@@ -243,8 +242,52 @@ namespace HUD
             const bool active=object && api.active(object,nullptr) && Active(Parent(transform),depth+1);
             activeCache.Store(transform,active);return active;
         }
+        void* HudComponentType(std::string_view name)
+        {
+            struct Type {const char* qualified;void* reflection=nullptr;bool resolved=false;};
+            static std::unordered_map<std::string_view,Type> types{
+                {"MonoQuestTrace",{"MoleMole.MonoQuestTrace, Assembly-CSharp-firstpass"}},
+                {"MonoQuestHintText",{"MoleMole.MonoQuestHintText, Assembly-CSharp-firstpass"}},
+                {"MonoProgressGuideHint",{"MoleMole.MonoProgressGuideHint, Assembly-CSharp-firstpass"}},
+                {"MonoProgressGuideListedHint",{"MoleMole.MonoProgressGuideListedHint, Assembly-CSharp-firstpass"}},
+                {"MonoNearbyTrackableQuestHint",{"MoleMole.MonoNearbyTrackableQuestHint, Assembly-CSharp-firstpass"}},
+                {"MonoControlElement",{"MoleMole.MonoControlElement, Assembly-CSharp-firstpass"}},
+                {"MonoTeamBtn",{"MoleMole.MonoTeamBtn, Assembly-CSharp-firstpass"}},
+                {"MonoActionPanelContainer",{"MoleMole.MonoActionPanelContainer, Assembly-CSharp-firstpass"}},
+                {"MonoQuestHintActiveController",{"MoleMole.MonoQuestHintActiveController, Assembly-CSharp"}},
+                {"MonoHandbookQuestGuideHint",{"MoleMole.MonoHandbookQuestGuideHint, Assembly-CSharp"}},
+                {"MonoReturnToQuestBtn",{"MoleMole.MonoReturnToQuestBtn, Assembly-CSharp"}},
+                {"MonoInLevelMainPage",{"MoleMole.MonoInLevelMainPage, Assembly-CSharp"}},
+                {"MonoActionBtnPanel",{"MoleMole.MonoActionBtnPanel, Assembly-CSharp"}},
+                {"MonoTeamButtonContainer",{"MoleMole.MonoTeamButtonContainer, Assembly-CSharp"}},
+                {"MonoInteePanel",{"MoleMole.MonoInteePanel, Assembly-CSharp"}},
+                {"Graphic",{"UnityEngine.UI.Graphic, UnityEngine.UI"}},
+                {"Image",{"UnityEngine.UI.Image, UnityEngine.UI"}},
+                {"RawImage",{"UnityEngine.UI.RawImage, UnityEngine.UI"}},
+                {"Text",{"UnityEngine.UI.Text, UnityEngine.UI"}},
+                {"SmoothMask",{"UnityEngine.UI.SmoothMask, UnityEngine.UI"}},
+                {"RectMask2D",{"UnityEngine.UI.RectMask2D, UnityEngine.UI"}},
+                {"SimpleText",{"UnityEngine.UI.SimpleText, Assembly-CSharp-firstpass"}},
+                {"Renderer",{"UnityEngine.Renderer, UnityEngine.CoreModule"}},
+            };
+            const auto it=types.find(name);
+            if(it==types.end() || !api.typeFromName)return nullptr;
+            auto& type=it->second;
+            if(!type.resolved)
+            {
+                auto* text=api.stringNew(type.qualified);
+                type.reflection=text?api.typeFromName(text,nullptr):nullptr;
+                type.resolved=true;
+            }
+            return type.reflection;
+        }
         void* Component(void* object,const char* type)
-        {if(!object)return nullptr;auto* text=api.stringNew(type);return text?api.component(object,text,nullptr):nullptr;}
+        {
+            if(!object)return nullptr;
+            if(api.componentOfType)
+                if(auto* reflected=HudComponentType(type))return api.componentOfType(object,reflected,nullptr);
+            auto* text=api.stringNew(type);return text?api.component(object,text,nullptr):nullptr;
+        }
         // Native type names resolve through a hash table, but script names make
         // Unity scan every loaded MonoScript. UGUI graphics require CanvasRenderer;
         // masks, key markers and quest hints live on RectTransforms. Check the
@@ -454,10 +497,10 @@ namespace HUD
                 for(unsigned depth=0;t && depth<48;++depth,t=api.parent(t,nullptr))
                 {
                     ancestors.push_back(t);
-                    if(!underAppliedRoot && (directHudRoots.count(t) || externalHudRoots.count(t) || combat.units.count(t) || combat.areas.count(t)))
+                    if(!underAppliedRoot)
                     {
                         auto r=records.find(Id(t));
-                        underAppliedRoot=r!=records.end() && r->second.token==t && r->second.registryMasks && r->second.layout.changed;
+                        underAppliedRoot=r!=records.end() && r->second.token==t && r->second.layoutRoot && r->second.layout.changed;
                     }
                 }
                 if(ancestors!=mask.ancestors)
@@ -498,7 +541,7 @@ namespace HUD
             for(int id:changedLayouts)
             {
                 const auto it=records.find(id);
-                if(it==records.end() || !it->second.registryMasks || Resolve(id)!=it->second.token)continue;
+                if(it==records.end() || !it->second.layoutRoot || Resolve(id)!=it->second.token)continue;
                 const auto group=maskOwnership.below.find(it->second.token);
                 if(group!=maskOwnership.below.end())owned.insert(group->second.begin(),group->second.end());
             }
@@ -606,7 +649,6 @@ namespace HUD
             RestoreAll();maskOwnership={};layoutIds.clear();layoutPaths.clear();maskRecords.clear();records.clear();nodes.clear();covered.clear();attempted.clear();unitBindings.clear();
             hiddenDrawings.clear();partialRegions.clear();nextNodeSweep=nextRecordSweep=512;
             maintainedLayouts.clear();
-            pendingQuestProbes.clear();queuedQuestProbes.clear();checkedQuestProbes.fill({});
             pendingStructuralNodes.clear();queuedStructuralNodes.clear();
             regions.clear();boundFields.clear();visibilityDirty.clear();layoutDirty.clear();added.clear();ClearFrame();
         }
@@ -688,7 +730,10 @@ namespace HUD
                 // typed component under the UI canvas may become an extra scope.
                 auto* canvasTransform=CanvasTransform();
                 if(!canvasTransform || transform==mainTransform || transform==pagesTransform ||
-                    api.parent(transform,nullptr)==pagesTransform || Path(transform,canvasTransform).empty())return false;
+                    api.parent(transform,nullptr)==pagesTransform)return false;
+                const auto canvasPath=Path(transform,canvasTransform);
+                if(canvasPath.empty() || (preset==UI::QuestTracking &&
+                    ("/"+canvasPath+"/").find("/InLevelMapPage/")!=std::string::npos))return false;
                 region.object=Id(object);region.transform=Id(transform);region.token=object;
                 region.canvasTransform=Id(canvasTransform);
                 region.path=std::string("GrpMainPage/@")+type+"/"+std::to_string(region.object);
@@ -755,7 +800,7 @@ namespace HUD
             lastSweep=frameGeneration;PruneDrawingCache();PruneLayoutCache();
         }
         void DiscoverDrawings(Node& cached,void* object,void* transform,int anchorId,int anchorTransformId,
-            const std::string& scopePath,void* knownGraphic,std::optional<DrawingMasks>& masks)
+            const std::string& scopePath,void* knownGraphic,std::optional<DrawingMasks>& masks,void* reportedRenderer=nullptr)
         {
             const int transformId=cached.transform;
             void* canvas=nullptr;auto* graphic=GraphicOf(object,&canvas,knownGraphic);
@@ -772,7 +817,8 @@ namespace HUD
             // Every approved HUD region owns its descendant drawing
             // components. Renderer covers particles, meshes, trails and
             // lines without region-specific names or MonoUIEffect checks.
-            if(auto* renderer=Component(object,"Renderer"))
+            if(reportedRenderer)drawings.push_back({reportedRenderer,"Renderer",true});
+            else if(auto* renderer=Component(object,"Renderer"))
             {
                 drawings.push_back({renderer,"Renderer",true});
                 // Preserve multiple drawing components on the same object.
@@ -856,7 +902,7 @@ namespace HUD
         }
         // The caller can only reuse a complete scan of a concrete transform.
         int DiscoverRegion(const Region& region,bool refresh=false,bool descendants=true,void* knownTransform=nullptr,
-            bool playback=false,bool structuralProbe=false,int reportedGraphic=0)
+            bool playback=false,bool structuralProbe=false,int reportedGraphic=0,void* reportedRenderer=nullptr)
         {
             const Region* scope=nullptr;
             for(const auto& candidate:regions)if(candidate.transform && Within(region.path,candidate.path)){scope=&candidate;break;}
@@ -970,11 +1016,11 @@ namespace HUD
                         }
                         // A pooled object can lose its key marker while its drawing is still hidden.
                         if(hadDrawings)
-                            DiscoverDrawings(cached,object,item.transform,anchorId,anchorTransformId,scopePath,graphic,masks);
+                            DiscoverDrawings(cached,object,item.transform,anchorId,anchorTransformId,scopePath,graphic,masks,reportedRenderer);
                     }
                 }
                 else if(!reuse || cached.minimalDrawingCache || !SamePlaybackDrawings(cached,object,item.transform,graphic,masks))
-                    DiscoverDrawings(cached,object,item.transform,anchorId,anchorTransformId,scopePath,graphic,masks);
+                    DiscoverDrawings(cached,object,item.transform,anchorId,anchorTransformId,scopePath,graphic,masks,reportedRenderer);
                 cached.minimalDrawingCache=minimalDrawingCache;
                 cached.discoveredFrame=frameGeneration;
                 if(!descendants)continue;
@@ -1013,31 +1059,30 @@ namespace HUD
         }
         // Trace owners can initialize before the main page, or outlive its replacement.
         // Keep weak instance identities until a page can adopt them.
-        std::vector<std::pair<int,void*>> createdTraces;
+        struct CreatedTrace {int id;void* token;const char* type;};
+        std::vector<CreatedTrace> createdTraces;
         void RememberCreatedTraces(const std::vector<VisualEvent>& events)
         {
-            for(const auto& e:events)if(e.preset==UI::QuestTracking && e.type && std::string_view(e.type)=="MonoQuestTrace")
+            for(const auto& e:events)if(e.preset==UI::QuestTracking && e.type &&
+                (std::string_view(e.type)=="MonoQuestTrace" || std::string_view(e.type)=="MonoQuestHintText"))
             {
                 createdTraces.erase(std::remove_if(createdTraces.begin(),createdTraces.end(),[&](const auto& item){
-                    return item.first==e.id || Resolve(item.first)!=item.second;
+                    return item.id==e.id || Resolve(item.id)!=item.token;
                 }),createdTraces.end());
-                if(Resolve(e.id)==e.token)createdTraces.emplace_back(e.id,e.token);
+                if(Resolve(e.id)==e.token)createdTraces.push_back({e.id,e.token,e.type});
             }
         }
         void AdoptCreatedTraces()
         {
-            for(auto [id,source]:createdTraces)
-                if(Resolve(id)==source)RegisterTypedRegion(source,UI::QuestTracking,"MonoQuestTrace");
+            for(const auto& trace:createdTraces)
+                if(Resolve(trace.id)==trace.token)RegisterTypedRegion(trace.token,UI::QuestTracking,trace.type);
         }
         void RegisterVisualSources(const std::vector<VisualEvent>& events)
         {
             if(regions.empty())regions=FixedRegions();
-            for(const auto& event:events)if(event.preset!=UI::PresetCount && Resolve(event.id)==event.token)
+            const auto interests=watchedPresets.load(std::memory_order_relaxed);
+            for(const auto& event:events)if(event.preset!=UI::PresetCount && (interests&(uint32_t{1}<<event.preset)) && Resolve(event.id)==event.token)
                 RegisterTypedRegion(event.token,event.preset,event.type);
-        }
-        QuestProbeResult& QuestProbeCache(int object)
-        {
-            return checkedQuestProbes[static_cast<unsigned>(object)%checkedQuestProbes.size()];
         }
         void PruneDrawingCache()
         {
@@ -1138,7 +1183,7 @@ namespace HUD
                 }
             }
         }
-        bool NeedsQuestPrefabProbe(const UI::Settings& config)
+        bool NeedsQuestLayoutOrVisibility(const UI::Settings& config)
         {
             return config.scale!=1 || config.hiddenPresets[UI::QuestTracking] || config.hiddenPresets[UI::AllMainUi];
         }
@@ -1220,20 +1265,40 @@ namespace HUD
                 LearnCombatRoute(target);
             }
         }
+        bool InheritsBoundLayout(const std::string& path,int transform)
+        {
+            if(!maskOwnership.seeded || settings->scale==1 || SubtreeHasVisibilityTarget(path))return false;
+            const auto match=Classify(path,regions);
+            if(match.unit==path || ((effectiveMask&KeyHintsMask) && (match.presets&KeyHintAreas)))return false;
+            const auto layout=layoutPaths.find(match.unit);
+            if(layout==layoutPaths.end())return false;
+            const auto& owner=records.at(layout->second);
+            if(!owner.applyScale || Resolve(owner.transform)!=owner.token)return false;
+            // Different live instances can have identical paths.
+            for(int parent=Parent(transform);parent && parent!=rootTransformId;parent=Parent(parent))
+                if(parent==owner.transform)
+                {
+                    partialRegions.insert(match.unit);
+                    return true;
+                }
+            return false;
+        }
         bool DiscoverVisuals(const std::vector<VisualEvent>& events,const std::unordered_map<int,std::string>& scanned)
         {
-            const bool probeQuest=NeedsQuestPrefabProbe(*settings);
-            if(events.empty() && (!probeQuest || pendingQuestProbes.empty()))return false;
+            const bool questInterested=NeedsQuestLayoutOrVisibility(*settings);
+            if(events.empty())return false;
             // Generic effects inherit scale from an owning HUD unit. Direct
             // graphics still register immediately, including new unit drawings.
-            struct Request {std::string path;int transform;bool subtree,playback;int graphic;};
+            struct Request {std::string path;int transform;bool subtree,playback;int graphic;bool drawingsOnly;};
             std::vector<Request> requests;
             std::unordered_map<int,size_t> requestIndex;
-            auto request=[&](const std::string& path,int transform,bool subtree,bool playback=false,int graphic=0){
+            auto request=[&](const std::string& path,int transform,bool subtree,bool playback=false,int graphic=0,bool drawingsOnly=false){
                 auto [it,inserted]=requestIndex.try_emplace(transform,requests.size());
-                if(inserted)requests.push_back({path,transform,subtree,playback,graphic});
+                if(inserted)requests.push_back({path,transform,subtree,playback,graphic,drawingsOnly});
                 else {
                     auto& existing=requests[it->second];
+                    if(subtree && existing.subtree)existing.drawingsOnly&=drawingsOnly;
+                    else if(subtree)existing.drawingsOnly=drawingsOnly;
                     existing.subtree|=subtree;
                     existing.playback=existing.playback && playback;
                     if(graphic)existing.graphic=graphic;
@@ -1257,24 +1322,6 @@ namespace HUD
                 auto* value=Resolve(transform);if(!value){outside.insert(transform);return false;}
                 const auto& prefix=eventPaths.at(parent);
                 eventPaths.emplace(transform,prefix+(prefix.empty()?"":"/")+Name(value));return true;
-            };
-            std::unordered_map<int,bool> questPrefabScopes;
-            auto inQuestPrefabScope=[&](auto&& self,int transform,unsigned depth)->bool {
-                if(!transform || depth>=48)return false;
-                if(const auto cached=questPrefabScopes.find(transform);cached!=questPrefabScopes.end())return cached->second;
-                // Reject map descendants before asking for their names or component types.
-                auto* object=self(self,Parent(transform),depth+1)?Resolve(transform):nullptr;
-                const bool allowed=object && Name(object)!="InLevelMapPage";
-                questPrefabScopes.emplace(transform,allowed);
-                return allowed;
-            };
-            auto questProbeAllowed=[&](int transform){
-                if(questPrefabScopes.empty())
-                {
-                    questPrefabScopes.emplace(rootTransformId,true);
-                    if(auto* canvas=CanvasTransform())questPrefabScopes.emplace(Id(canvas),true);
-                }
-                return inQuestPrefabScope(inQuestPrefabScope,transform,0);
             };
             const auto registeredRegionCount=regions.size();
             auto coveredByInitialScan=[&](int transform,const std::string& path){
@@ -1318,9 +1365,15 @@ namespace HUD
                             !event.subtree && !event.gameObject?event.id:0);
                     continue;
                 }
+                if(event.drawingsOnly && onHud && scope!=regions.end() && BoundCombatPath(eventPaths.at(transformId)))
+                {
+                    const auto& path=eventPaths.at(transformId);
+                    if(!Forbidden(path))request(path,transformId,true,event.playback,0,true);
+                    continue;
+                }
                 const bool internalSubtree=scope!=regions.end() && !scope->transform && event.subtree && event.preset==UI::PresetCount;
                 const bool structuralOnly=internalSubtree && !SubtreeHasVisibilityTarget(eventPaths.at(transformId));
-                const bool questBranch=structuralOnly && probeQuest && std::any_of(regions.begin(),regions.end(),[&](const Region& r){
+                const bool questBranch=structuralOnly && questInterested && std::any_of(regions.begin(),regions.end(),[&](const Region& r){
                     return r.preset==UI::QuestTracking && Within(eventPaths.at(transformId),r.path);
                 });
                 if(structuralOnly && event.gameObject && !questBranch)
@@ -1344,25 +1397,13 @@ namespace HUD
                         continue;
                     }
                 }
-                // Generic prefab and effect notifications share an instance cache.
-                if(probeQuest && event.subtree && event.preset==UI::PresetCount && objectId && transformId)
-                {
-                    const auto& checked=QuestProbeCache(objectId);
-                    const bool known=checked.probe.object==objectId && checked.probe.transform==transformId && checked.probe.token==object &&
-                        (!checked.source || Resolve(checked.source)==checked.sourceToken);
-                    if(!known && questProbeAllowed(Parent(transformId)))
-                    {
-                        auto [entry,inserted]=queuedQuestProbes.try_emplace(objectId,object);
-                        if(inserted || entry->second!=object)
-                        {
-                            entry->second=object;
-                            pendingQuestProbes.push_back({objectId,transformId,object});
-                        }
-                    }
-                }
                 if(scope==regions.end())continue;
                 const auto& path=eventPaths.at(transformId);
                 if(Forbidden(path))continue;
+                if(!event.subtree && event.preset==UI::PresetCount && InheritsBoundLayout(path,transformId))
+                {
+                    continue;
+                }
                 if(event.rowId)
                 {
                     // The option may be pooled or reparented between the add and render callbacks.
@@ -1374,7 +1415,12 @@ namespace HUD
                     if(!relative.empty())
                     {
                         const auto rowPath=path+"/"+relative;
-                        if(!Forbidden(rowPath))request(rowPath,Id(target),true);
+                        const int rowTransform=Id(target);
+                        if(!Forbidden(rowPath) && !InheritsBoundLayout(rowPath,rowTransform))
+                        {
+                            const bool drawingsOnly=SubtreeHasVisibilityTarget(rowPath) && (!LayoutDemand() || maskOwnership.seeded);
+                            request(rowPath,rowTransform,true,false,0,drawingsOnly);
+                        }
                     }
                     continue;
                 }
@@ -1387,50 +1433,59 @@ namespace HUD
                 else request(path,transformId,event.subtree,event.playback,
                     !event.subtree && !event.gameObject && event.preset==UI::PresetCount?event.id:0);
             }
-            // The typed lifecycle events register immediately. Only the fallback
-            // for unknown prefab roots shares this work across render passes.
-            for(size_t i=0;probeQuest && i<QuestProbeBudget && !pendingQuestProbes.empty();++i)
-            {
-                const auto probe=pendingQuestProbes.front();pendingQuestProbes.pop_front();
-                const auto queued=queuedQuestProbes.find(probe.object);
-                if(queued==queuedQuestProbes.end() || queued->second!=probe.token)continue;
-                queuedQuestProbes.erase(queued);
-                auto* object=Resolve(probe.object);auto* transform=Resolve(probe.transform);
-                if(object!=probe.token || !transform || api.owner(transform,nullptr)!=object || !questProbeAllowed(probe.transform))continue;
-                QuestProbeResult result{probe};
-                bool checked=true;
-                const bool rect=HasRect(object);
-                for(const char* type:QuestHintTypes)if(auto* hint=UiComponent(object,rect,type))
-                {
-                    checked=RegisterTypedRegion(hint,UI::QuestTracking,type);
-                    if(checked)
-                    {
-                        const int source=Id(hint);
-                        const auto region=std::find_if(regions.begin(),regions.end(),[&](const Region& candidate){
-                            return candidate.preset==UI::QuestTracking && candidate.source==source && candidate.sourceToken==hint;
-                        });
-                        result.source=source;result.sourceToken=hint;
-                        if(region!=regions.end() && RegionNeeded(*region))request(region->path,probe.transform,true);
-                    }
-                    break;
-                }
-                if(checked)QuestProbeCache(probe.object)=result;
-            }
             // If an ancestor scan reaches a limit, keep its nested requests.
             // Playback can reuse drawing metadata, so it only covers playback.
-            std::unordered_set<int> completedRequests;
+            const auto discoverDrawingComponents=[&](void* root,const std::string& rootPath){
+                if(!api.drawingComponentsInChildren)return false;
+                void* types[]={HudComponentType("Graphic"),HudComponentType("Renderer")};
+                if(!types[0] || !types[1])return false;
+                auto* rootObject=api.owner(root,nullptr);
+                for(unsigned kind=0;kind<2;++kind)
+                {
+                    const bool graphic=kind==0;
+                    auto* array=api.drawingComponentsInChildren(rootObject,types[kind],true,nullptr);
+                    if(!array)return false;
+                    // IL2CPP single-dimensional reference array, including inactive children.
+                    const auto count=ReadField<size_t>(array,0x18);
+                    if(count>NodeLimit)return false;
+                    for(size_t i=0;i<count;++i)
+                    {
+                        auto* component=ReadField<void*>(array,0x20+i*sizeof(void*));
+                        if(!component)continue;
+                        auto* object=api.owner(component,nullptr);
+                        auto* transform=object?api.transform(object,nullptr):nullptr;
+                        const int id=Id(transform);
+                        if(!id || !eventPath(eventPath,id,0))continue;
+                        const auto& path=eventPaths.at(id);
+                        if(!Within(path,rootPath) || Forbidden(path))continue;
+                        auto* drawing=graphic?Component(object,"CanvasRenderer"):component;
+                        if(!drawing)continue;
+                        const auto known=records.find(Id(drawing));
+                        if(known!=records.end() && known->second.token==drawing && known->second.objectToken==object &&
+                            known->second.path==path && (!graphic || known->second.graphicToken==component) && Identity(known->second))continue;
+                        DiscoverRegion({path,UI::AllMainUi},true,false,transform,false,false,graphic?Id(component):0,graphic?nullptr:component);
+                    }
+                }
+                return true;
+            };
+            std::unordered_set<int> completedRequests,completedDrawingRequests;
             auto discover=[&](const Request& entry)
             {
                 if(coveredByInitialScan(entry.transform,entry.path))return;
                 int ancestor=Parent(entry.transform);
                 for(unsigned depth=0;ancestor && depth<32;++depth,ancestor=Parent(ancestor))
-                    if(completedRequests.count(ancestor))
+                    if(completedRequests.count(ancestor) || (entry.drawingsOnly && completedDrawingRequests.count(ancestor)))
                     {
                         const auto& scan=requests[requestIndex.at(ancestor)];
                         if((!scan.playback || entry.playback) && Within(entry.path,scan.path))return;
                     }
                 auto* target=Resolve(entry.transform);
                 if(!target)return;
+                if(entry.drawingsOnly && discoverDrawingComponents(target,entry.path))
+                {
+                    completedDrawingRequests.insert(entry.transform);
+                    return;
+                }
                 if(const int scannedRoot=DiscoverRegion({entry.path,UI::AllMainUi},true,entry.subtree,target,
                     entry.playback,false,entry.graphic))
                     completedRequests.insert(scannedRoot);
@@ -2186,22 +2241,17 @@ namespace HUD
             const bool retiredSource=std::exchange(checkSourcesAfterFilter,false) && events.empty() &&
                 std::any_of(regions.begin(),regions.end(),ExpiredRegion);
             const bool scopedLayoutChange=std::exchange(scopedLayoutsChanged,false) || retiredSource;
-            const bool questWork=!pendingQuestProbes.empty() && NeedsQuestPrefabProbe(*next);
-            if(next==settings && !captured && !command && !restoreChanged && !scopedLayoutChange && !questWork && pendingStructuralNodes.empty() && events.empty())return;
+            if(next==settings && !captured && !command && !restoreChanged && !scopedLayoutChange && pendingStructuralNodes.empty() && events.empty())return;
             restored=nextRestored;
             const auto previous=settings;settings=next;
             const bool uiChanged=!previous || !SameUi(*previous,*settings);
-            if(!uiChanged && !captured && !command && !restoreChanged && !scopedLayoutChange && !questWork && pendingStructuralNodes.empty() && events.empty())return;
+            if(!uiChanged && !captured && !command && !restoreChanged && !scopedLayoutChange && pendingStructuralNodes.empty() && events.empty())return;
             visibilityDirty.clear();layoutDirty.clear();added.clear();
             bool force=!previous || captured!=0 || restoreChanged;
             const auto oldMask=effectiveMask;
             if(uiChanged)
             {
                 effectiveMask=HiddenMask(*settings);
-                if(!NeedsQuestPrefabProbe(*settings))
-                {
-                    queuedQuestProbes.clear();pendingQuestProbes.clear();
-                }
                 // A dormant region can acquire rows without our observing them.
                 // Revisit its known root once when the user enables its feature.
                 if(previous)
@@ -2221,13 +2271,16 @@ namespace HUD
             }
             bool replaced=false;
             if(captured && !DiscoverRoot(captured,replaced))return;
-            if(!Demand() && events.empty() && !(command&2)){RestoreAll();combat={};return;}
+            if(!Demand() && !(command&2))
+            {
+                if(uiChanged || restoreChanged){RestoreAll();combat={};}
+                return;
+            }
             if(!captured && !DiscoverRoot(0,replaced))return;force=force || replaced;
             const auto regionCount=regions.size();
             const bool removedRegions=(retiredSource || !events.empty()) && PruneRegions();
             RegisterVisualSources(events);
-            if(replaced || uiChanged)AdoptCreatedTraces();
-            if(!Demand() && !(command&2)){RestoreAll();return;}
+            if((replaced || uiChanged) && (SourceInterests(*settings)&QuestTrackingMask))AdoptCreatedTraces();
             if(command&2){LoadRegions(true);MaintainLayouts();Export();ResetCache();LoadRegions(true);AdoptCreatedTraces();force=true;}
             if(faulted.load()){RestoreAll();return;}
             const bool startTrackingKeyHints=(effectiveMask&~oldMask&KeyHintsMask)!=0;
@@ -2248,6 +2301,7 @@ namespace HUD
                     else ++it;
                 }
             }
+            if(LayoutDemand() && api.canvasRegistry && api.clipRegistry)SeedMaskOwnership();
             if(force || uiChanged || scopedLayoutChange || !events.empty())LoadRegions();
             if(replaced || uiChanged || (command&2) || combat.hierarchyChanged || !combat.createdUnits.empty() || !combat.reportedKeys.empty() || !combat.moved.empty())
                 BindCombat(replaced || uiChanged || (command&2));
@@ -2311,7 +2365,7 @@ namespace HUD
                     (preset!=UI::QuestTracking && !(watchedPresets.load(std::memory_order_acquire)&(uint32_t{1}<<preset)))))return false;
             const DWORD thread=uiThread.load();return !thread || thread==GetCurrentThreadId();
         }
-        bool AcceptVisualSource(void* source,bool gameObject,bool subtree,bool playback,bool& checkSources)
+        bool AcceptVisualSource(void* source,bool gameObject,bool subtree,bool playback,bool& checkSources,bool& drawingsOnly)
         {
             // Awake can establish new scopes at render.
             if(!mainTransform || pendingPage.load(std::memory_order_acquire))return true;
@@ -2319,7 +2373,19 @@ namespace HUD
             auto* target=owner?api.transform(owner,nullptr):nullptr;
             const auto admit=[&](CombatRoute route,void* anchor){
                 if(route==CombatRoute::HintOrFallback)return true;
-                checkSources=false;return combat.visibleAreas.count(anchor)!=0;
+                checkSources=false;
+                if(!combat.visibleAreas.count(anchor))return false;
+                const auto preset=combat.areas.at(anchor)==SkillHudPath?UI::SkillControls:UI::Team;
+                if(!(effectiveMask&(uint32_t{1}<<preset)))
+                {
+                    // A custom selector can match a single sibling and pooled nodes can be renamed.
+                    const auto path=Path(target,mainTransform);
+                    if(Forbidden(path) || !SubtreeHasVisibilityTarget(path))return false;
+                }
+                // A hidden area admits its concrete drawings. Mounting an effect does
+                // not make its transforms new layout units, key hints or quest owners.
+                drawingsOnly=subtree;
+                return true;
             };
             if(const auto found=combat.routes.find(target);found!=combat.routes.end() && !ReparentScope::Affects(target))
             {
@@ -2332,7 +2398,7 @@ namespace HUD
             }
             VisualChain ancestors;
             auto* t=target;
-            bool knownRegion=false,canvasCandidate=false,direct=false;
+            bool knownRegion=false;
             for(size_t depth=0;t && depth<ancestors.size();++depth,t=api.parent(t,nullptr))
             {
                 ancestors[depth]=t;
@@ -2344,7 +2410,6 @@ namespace HUD
                     return admit(route,t);
                 }
                 if(externalHudRoots.count(t))return true;
-                direct=direct || directHudRoots.count(t);
                 knownRegion=knownRegion || activeHudRoots.count(t);
                 if(t==mainTransform)
                 {
@@ -2371,46 +2436,29 @@ namespace HUD
                         if(anchor && binding.child)anchor=Relative(anchor,binding.child);
                         if(anchor && std::find(ancestors.begin(),ancestors.begin()+depth,anchor)!=ancestors.begin()+depth)return true;
                     }
-                    canvasCandidate=true;break;
+                    return false;
                 }
-                if(t==pagesTransform || t==canvasTransformToken)
-                {
-                    if(direct)return false;
-                    canvasCandidate=true;
-                    if(subtree && depth && NeedsQuestPrefabProbe(*settings) &&
-                        Name(ancestors[depth-1])=="InLevelMapPage")canvasCandidate=false;
-                    break;
-                }
-            }
-            // Unknown prefab roots may host quest types without a dedicated
-            // callback. Only a positive typed probe can schedule HUD discovery.
-            if(canvasCandidate && subtree && target && NeedsQuestPrefabProbe(*settings))
-            {
-                const int object=Id(owner),transform=Id(target);
-                const auto& checked=QuestProbeCache(object);
-                if(checked.probe.object==object && checked.probe.token==owner && checked.probe.transform==transform &&
-                    (!checked.source || api.resolve(checked.source,nullptr)==checked.sourceToken))return false;
-                auto [entry,inserted]=queuedQuestProbes.try_emplace(object,owner);
-                if(inserted || entry->second!=owner)
-                {
-                    entry->second=owner;pendingQuestProbes.push_back({object,transform,owner});
-                }
+                if(t==pagesTransform || t==canvasTransformToken)break;
             }
             return false;
         }
-        bool QueueVisual(void* component,UI::Preset preset=UI::PresetCount,const char* type=nullptr,bool subtree=false,bool gameObject=false,bool playback=false,void* row=nullptr)
+        void RegisterQuestPrefab(void* object);
+        bool QueueVisual(void* component,UI::Preset preset=UI::PresetCount,const char* type=nullptr,bool subtree=false,bool gameObject=false,bool playback=false,void* row=nullptr,bool newInstance=false)
         {
             if(!component || !CanQueueVisual(preset))return false;
             bool queued=false;
             try{Guard([&]{
-                bool checkSources=true;
-                if(preset==UI::PresetCount && !AcceptVisualSource(component,gameObject,subtree,playback,checkSources))
+                bool checkSources=true,drawingsOnly=false;
+                const bool accepted=preset!=UI::PresetCount || AcceptVisualSource(component,gameObject,subtree,playback,checkSources,drawingsOnly);
+                if(newInstance && checkSources && (watchedPresets.load(std::memory_order_relaxed)&QuestTrackingMask))
+                    RegisterQuestPrefab(gameObject?component:api.owner(component,nullptr));
+                if(!accepted)
                 {checkSourcesAfterFilter|=checkSources;return;}
                 const int id=Id(component);if(!id)return;
                 std::lock_guard<std::mutex> lock(visualMutex);
                 const int rowId=Id(row);
                 if(row && !rowId)return;
-                const VisualEvent event{id,component,preset,type,subtree,gameObject,playback,rowId,row};
+                const VisualEvent event{id,component,preset,type,subtree,gameObject,playback,rowId,row,drawingsOnly};
                 // Distinct sources or scan modes must survive until discovery.
                 auto [it,inserted]=visualEvents.insert(event);
                 if(inserted)
@@ -2426,25 +2474,41 @@ namespace HUD
         {originalGraphicEnable(graphic,method);QueueVisual(graphic);}
         void __fastcall OnGraphicLightActivate(void* graphic,void* method)
         {originalGraphicLightActivate(graphic,method);QueueVisual(graphic);}
-        bool QueueEffectInstance(void* effect,bool playback=false)
+        void RegisterQuestPrefab(void* object)
+        {
+            if(!object)return;
+            Guard([&]{
+                if(!HasRect(object))return;
+                for(const char* type:QuestHintTypes)if(auto* marker=Component(object,type))
+                {
+                    // The factory can return before SetParent. Registration validates
+                    // the final HUD or canvas scope on the next render.
+                    QueueVisual(marker,UI::QuestTracking,type,true);
+                    return;
+                }
+            });
+        }
+        void* MountedEffect(void* effect)
+        {return effect?ReadField<void*>(effect,0x20):nullptr;}
+        bool QueueEffectInstance(void* effect,bool playback=false,void* previous=nullptr)
         {
             if(!effect || !CanQueueVisual(UI::PresetCount))return false;
             bool queued=false;
             Guard([&]{
                 // Both effect owners store the mounted GameObject at 0x20 in both 7.2 builds.
-                auto* instance=*reinterpret_cast<void**>(static_cast<unsigned char*>(effect)+0x20);
-                if(instance){QueueVisual(instance,UI::PresetCount,nullptr,true,true,playback);queued=true;}
+                auto* instance=MountedEffect(effect);
+                if(instance){QueueVisual(instance,UI::PresetCount,nullptr,true,true,playback,nullptr,!playback && instance!=previous);queued=true;}
             });
             return queued;
         }
         void __fastcall OnEffectEnable(void* effect,void* method)
-        {originalEffectEnable(effect,method);if(!QueueEffectInstance(effect))QueueVisual(effect,UI::PresetCount,nullptr,true);}
+        {auto* previous=MountedEffect(effect);originalEffectEnable(effect,method);if(!QueueEffectInstance(effect,false,previous))QueueVisual(effect,UI::PresetCount,nullptr,true);}
         void __fastcall OnEffectSetObject(void* effect,void* prefab,void* method)
-        {originalEffectSetObject(effect,prefab,method);QueueEffectInstance(effect);}
+        {auto* previous=MountedEffect(effect);originalEffectSetObject(effect,prefab,method);QueueEffectInstance(effect,false,previous);}
         void __fastcall OnEffectPlay(void* effect,bool includeChildren,void* method)
         {originalEffectPlay(effect,includeChildren,method);QueueEffectInstance(effect,true);}
         void __fastcall OnFeatureEffectMount(void* effect,void* method)
-        {originalFeatureEffectMount(effect,method);QueueEffectInstance(effect);}
+        {auto* previous=MountedEffect(effect);originalFeatureEffectMount(effect,method);QueueEffectInstance(effect,false,previous);}
         void __fastcall OnQuestEnable(void* quest,void* method)
         {originalQuestEnable(quest,method);QueueVisual(quest,UI::QuestTracking,"MonoQuestHintText",true);}
         void RegisterQuestSlot(void* owner,size_t field)
@@ -2499,7 +2563,7 @@ namespace HUD
         void __fastcall OnInteeSwitchKeyRefresh(void* panel,void* method)
         {originalInteeSwitchKeyRefresh(panel,method);QueueInteeKeys(panel);}
         void* __fastcall OnPrefabInstance(void* plugin,int index,void* parent,void* mount,void* method)
-        {auto* result=originalPrefabInstance(plugin,index,parent,mount,method);QueueVisual(result,UI::PresetCount,nullptr,true);return result;}
+        {auto* result=originalPrefabInstance(plugin,index,parent,mount,method);QueueVisual(result,UI::PresetCount,nullptr,true,false,false,nullptr,true);return result;}
         void __fastcall OnRender(void* method)
         {
             originalRender(method);if(!ready.load(std::memory_order_acquire) || applying)return;
@@ -2636,6 +2700,7 @@ namespace HUD
             auto address=[&](const Native::Method& method)->void*{auto* p=reinterpret_cast<void*>(base+method.rva);const bool match=Support::MatchesEntryBytes(p,method.bytes);if(!match)valid=false;return match?p:nullptr;};
 #define LOAD(field,method) api.field=reinterpret_cast<decltype(api.field)>(address(profile.method))
             questOwnerField=profile.questOwnerField;questContextField=profile.questContextField;
+            LOAD(componentOfType,ComponentOfType);LOAD(typeFromName,TypeFromName);LOAD(drawingComponentsInChildren,DrawingComponentsInChildren);
             LOAD(canvasRegistry,CanvasRegistry);LOAD(clipRegistry,ClipRegistry);
             LOAD(stringNew,StringNew);LOAD(find,FindObject);LOAD(transform,ObjectTransform);LOAD(owner,ComponentObject);LOAD(parent,Parent);LOAD(name,Name);
             LOAD(id,InstanceId);LOAD(resolve,FromId);LOAD(count,ChildCount);LOAD(component,ComponentByName);LOAD(childPath,FindTransform);LOAD(child,Child);LOAD(active,ActiveSelf);
