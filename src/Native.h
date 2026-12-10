@@ -7,34 +7,35 @@ namespace Native
 {
     struct Method { uintptr_t rva; const char* bytes; };
 
-    // Serialized HUD owners shared by the two verified 7.2 builds.
-    namespace Combat72
+    // Native Unity C++ object layout and serialized MonoTeamBtn offset verified on both 7.2 builds.
+    namespace Unity72
     {
-        constexpr size_t ActivePanel=0x48, FirstSlotKey=0x200, LastSlotKey=0x288;
-        constexpr size_t TeamPcGroup=0x150, TeamPrefabPlugin=0x128, PrefabSlots=0x18;
+        constexpr size_t ManagedCachedPtr = 0x10;
+        constexpr size_t ObjectInstanceId = 0x08;
+        constexpr size_t ComponentGameObject = 0x40;
+        constexpr size_t GameObjectComponents = 0x40;
+        constexpr size_t GameObjectComponentCount = 0x48;
+        constexpr size_t GameObjectActiveSelf = 0x1F6;
+        constexpr size_t GameObjectActiveCached = 0x1F8;
+        constexpr size_t GameObjectName = 0x208;
+        constexpr size_t TransformChildren = 0x80;
+        constexpr size_t TransformChildCount = 0x90;
+        constexpr size_t TransformParent = 0xA0;
+        constexpr size_t CanvasRendererColor = 0x48;
+        constexpr size_t RendererSceneHandle = 0x2FC;
+        constexpr size_t RendererEnabled = 0x324;
+        constexpr size_t TeamPcGroup = 0x150;
     }
 
     struct Profile
     {
         const wchar_t* executableName;
         uint32_t timestamp, imageSize;
-        Method ReadCanvasColor;
-        Method SetCanvasAlpha;
         Method SetLocalPosition;
         Method StringNew;
         Method FindObject;
-        Method ObjectTransform;
-        Method ComponentObject;
         Method ComponentByName;
-        Method ReadRendererEnabled;
-        Method SetRendererEnabled;
-        Method Name;
-        Method InstanceId;
         Method FromId;
-        Method ActiveSelf;
-        Method Parent;
-        Method ChildCount;
-        Method Child;
         Method FindTransform;
         Method ReadScale;
         Method ReadLocalPosition;
@@ -73,8 +74,11 @@ namespace Native
         Method RectDisable;
         Method RectParent;
         Method RectCanvas;
-        Method SetTransformParent;
-        Method BindSkillKey, TeamPadKey, MountedPrefab, TeamAcquire, SkillAwake;
+        Method TransformSetParent;
+        Method CanvasRendererSetColor;
+        Method CanvasRendererClear;
+        Method RendererUpdate;
+        Method GameObjectIsActive;
         Method TypeFromName, DrawingComponentsInChildren, ComponentOfType;
 
         constexpr bool MatchesFingerprint(uint32_t actualTimestamp, uint32_t actualImageSize) const
@@ -87,23 +91,11 @@ namespace Native
     // SHA256: 8b014f64b5dc12fbc476e0c362b053abfdd7a1378cd282e4ad81057621dbd6b5
     inline constexpr Profile CN72{
         L"YuanShen.exe", 0x6AD886FB, 0x1B65F000,
-        {0x117E860, "48 89 5C 24 08 57 48 83 EC 30 48 8B FA 48 8B D9 48 85 C9 74 44 E8 E6 D5 2D 00 48 85 C0 74 3A 48"}, // ReadCanvasColor
-        {0x117E980, "40 53 48 83 EC 40 0F 29 74 24 30 0F 28 F1 48 8B D9 48 85 C9 74 42 E8 C5 D4 2D 00 48 85 C0 74 38"}, // SetCanvasAlpha
         {0x1447C10, "48 89 5C 24 08 57 48 83 EC 20 48 8B FA 48 8B D9 48 85 C9 74 1F E8 36 42 01 00 48 85 C0 74 15 48"}, // SetLocalPosition
         {0x19C21C90, "56 48 83 EC 20 48 85 C9 74 17 48 89 CE E8 3E 4B 09 E8 48 89 F1 89 C2 48 83 C4 20 5E E9 3F DF 90"}, // StringNew
         {0x1464800, "40 53 48 83 EC 50 48 89 4C 24 60 48 8D 54 24 20 48 8D 4C 24 60 E8 96 E8 06 00 48 8B 08 48 85 C9"}, // FindObject
-        {0x1463E80, "40 53 48 83 EC 20 48 8B D9 48 85 C9 0F 84 85 00 00 00 E8 C9 7F FF FF 48 85 C0 74 7B 48 8B 40 40"}, // ObjectTransform
-        {0x1464D40, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 4A E8 0D 71 FF FF 48 85 C0 74 40 48 89 7C 24 38 48 8B 78"}, // ComponentObject
         {0x1463870, "40 53 48 83 EC 50 48 8B D9 48 89 54 24 60 48 8D 54 24 20 48 8D 4C 24 60 E8 23 F8 06 00 48 85 DB"}, // ComponentByName
-        {0x98C0B0, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 1C E8 9D FD AC 00 48 85 C0 74 12 48 8B 10 48 8B C8 48 83"}, // ReadRendererEnabled
-        {0x98C100, "48 89 5C 24 10 57 48 83 EC 20 0F B6 FA 48 8B D9 48 85 C9 74 27 E8 46 FD AC 00 48 85 C0 74 1D 4C"}, // SetRendererEnabled
-        {0x1449820, "40 53 48 81 EC 80 00 00 00 48 8B D9 48 85 C9 0F 84 DC 00 00 00 E8 26 26 01 00 48 85 C0 0F 84 CE"}, // Name
-        {0x1A226BE0, "56 48 83 EC 20 48 89 CE 48 8B 49 10 48 85 C9 74 25 8B 05 89 57 64 EB 83 F8 FF 75 0F E8 3F 2A 22"}, // InstanceId
         {0x1449F50, "48 83 EC 28 8B D1 48 8B 0D 73 FC 35 04 48 85 C9 75 14 33 D2 48 8D 4C 24 38 E8 22 00 09 00 48 8B"}, // FromId
-        {0x1464000, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 17 E8 4D 7E FF FF 48 85 C0 74 0D 0F B6 80 F6 01 00 00 48"}, // ActiveSelf
-        {0x14482E0, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 24 E8 6D 3B 01 00 48 85 C0 74 1A 48 8B 90 A0 00 00 00 48"}, // Parent
-        {0x1448B40, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 16 E8 0D 33 01 00 48 85 C0 74 0C 8B 80 90 00 00 00 48 83"}, // ChildCount
-        {0x1448EA0, "48 89 5C 24 10 57 48 83 EC 20 48 63 FA 48 8B D9 48 85 C9 74 39 E8 A6 2F 01 00 48 85 C0 74 2F 85"}, // Child
         {0x1448CE0, "48 89 5C 24 18 57 48 83 EC 50 48 8B D9 48 89 54 24 60 48 8D 54 24 20 48 8D 4C 24 60 E8 AF A3 08"}, // FindTransform
         {0x1447DA0, "48 89 5C 24 08 57 48 83 EC 30 48 8B FA 48 8B D9 48 85 C9 74 30 E8 A6 40 01 00 48 85 C0 74 26 48"}, // ReadScale
         {0x1447BC0, "48 89 5C 24 08 57 48 83 EC 30 48 8B FA 48 8B D9 48 85 C9 74 30 E8 86 42 01 00 48 85 C0 74 26 48"}, // ReadLocalPosition
@@ -142,12 +134,11 @@ namespace Native
         {0x1A318DF0, "56 57 53 48 83 EC 20 48 8B 79 28 48 85 FF 0F 84 EB 00 00 00 48 89 CE 44 8B 47 30 45 85 C0 7E 38"}, // RectDisable
         {0x1A3199F0, "C6 41 30 01 C3 66 66 2E 0F 1F 84 00 00 00 00 00 48 C7 41 58 00 00 00 00 C6 41 30 01 C3 0F 1F 00"}, // RectParent
         {0x1A319A00, "48 C7 41 58 00 00 00 00 C6 41 30 01 C3 0F 1F 00 48 83 EC 28 48 85 C9 74 09 48 83 C4 28 E9 9E A1"}, // RectCanvas
-        {0x1448450, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F2 48 8B D9 45 84 C0 74 16 48 85 C9 74 68 E8"}, // SetTransformParent
-        {0x11953D00, "41 56 56 57 53 48 83 EC 28 4C 89 C7 49 89 D6 48 89 CB 80 3D B1 50 EF F3 00 0F 85 9D 00 00 00 49"}, // BindSkillKey
-        {0xE76BD20, "56 57 48 83 EC 28 48 89 CE 80 3D A9 BF 43 F7 00 0F 84 91 00 00 00 80 3D 4D 52 08 F7 00 0F 85 A2"}, // TeamPadKey
-        {0xCF4DC10, "48 83 EC 28 41 89 D0 48 89 CA 80 3D 3B 50 8D F8 00 75 2E 45 85 C0 78 22 48 8B 42 18 48 85 C0 74"}, // MountedPrefab
-        {0xF52BA30, "56 57 48 83 EC 28 48 89 CA 80 3D 6D 6D 32 F6 00 75 76 48 8B 4A 40 48 85 C9 0F 84 8E 00 00 00 83"}, // TeamAcquire
-        {0x1197E150, "56 57 48 83 EC 28 48 89 CE 80 3D BD 0C ED F3 00 0F 85 5D 03 00 00 48 89 F1 E8 82 6B AE EF 48 85"}, // SkillAwake
+        {0x15D5FE0, "40 55 53 41 55 41 57 48 8D 6C 24 A8 48 81 EC 58 01 00 00 4C 8B EA 41 8B D8 48 8B 91 A0 00 00 00"}, // TransformSetParent
+        {0x1190230, "F3 0F 10 1A F3 0F 10 41 48 0F 2E C3 7A 29 75 27 F3 0F 10 41 4C 0F 2E 42 04 7A 1C 75 1A F3 0F 10"}, // CanvasRendererSetColor
+        {0x118F790, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 33 D2 48 8B D9 E8 47 01 00 00 F3 0F 10 43 48 F3 0F"}, // CanvasRendererClear
+        {0x17AEE20, "40 53 48 83 EC 20 80 B9 24 03 00 00 00 48 8B D9 74 28 80 B9 25 03 00 00 00 74 1F 48 8B 49 40 48"}, // RendererUpdate
+        {0x19DB5D0, "40 53 48 83 EC 20 0F B6 81 F8 01 00 00 48 8B D9 3C FF 75 57 80 B9 F6 01 00 00 00 74 0E 8B 41 0C"}, // GameObjectIsActive
         {0x7204800, "55 41 57 41 56 41 54 56 57 53 48 83 EC 40 48 8D 6C 24 40 48 C7 45 F0 FE FF FF FF 49 89 CF 80 3D CC 7B 97 FE 00 0F 84 AA"}, // TypeFromName
         {0x1A20F270, "48 83 EC 38 44 88 44 24 20 48 C7 44 24 30 00 00 00 00 C6 44 24 28 00 45 31 C0 41 B1 01 E8 DE 48 25 E7 90 48 83 C4 38 C3"}, // DrawingComponentsInChildren
         {0x14636A0, "48 89 5C 24 10 57 48 83 EC 50 48 8B F9 48 85 D2 75 04 33 DB EB 0B 48 8B CA E8 72 7A 05 FF 48 8B"}, // ComponentOfType
@@ -156,23 +147,11 @@ namespace Native
     // SHA256: b3001fc110b63e0e0ce24a77386e71d0eefaffaae244ea0c72645a659cb5ea6e
     inline constexpr Profile OS72{
         L"GenshinImpact.exe", 0x6AD8992C, 0x1B690000,
-        {0x117F860, "48 89 5C 24 08 57 48 83 EC 30 48 8B FA 48 8B D9 48 85 C9 74 44 E8 E6 D5 2D 00 48 85 C0 74 3A 48"}, // ReadCanvasColor
-        {0x117F980, "40 53 48 83 EC 40 0F 29 74 24 30 0F 28 F1 48 8B D9 48 85 C9 74 42 E8 C5 D4 2D 00 48 85 C0 74 38"}, // SetCanvasAlpha
         {0x1448C10, "48 89 5C 24 08 57 48 83 EC 20 48 8B FA 48 8B D9 48 85 C9 74 1F E8 36 42 01 00 48 85 C0 74 15 48"}, // SetLocalPosition
         {0x19C54AD0, "56 48 83 EC 20 48 85 C9 74 17 48 89 CE E8 FE 2C 06 E8 48 89 F1 89 C2 48 83 C4 20 5E E9 7F BF 8D"}, // StringNew
         {0x1465800, "40 53 48 83 EC 50 48 89 4C 24 60 48 8D 54 24 20 48 8D 4C 24 60 E8 96 E8 06 00 48 8B 08 48 85 C9"}, // FindObject
-        {0x1464E80, "40 53 48 83 EC 20 48 8B D9 48 85 C9 0F 84 85 00 00 00 E8 C9 7F FF FF 48 85 C0 74 7B 48 8B 40 40"}, // ObjectTransform
-        {0x1465D40, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 4A E8 0D 71 FF FF 48 85 C0 74 40 48 89 7C 24 38 48 8B 78"}, // ComponentObject
         {0x1464870, "40 53 48 83 EC 50 48 8B D9 48 89 54 24 60 48 8D 54 24 20 48 8D 4C 24 60 E8 23 F8 06 00 48 85 DB"}, // ComponentByName
-        {0x98D0B0, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 1C E8 9D FD AC 00 48 85 C0 74 12 48 8B 10 48 8B C8 48 83"}, // ReadRendererEnabled
-        {0x98D100, "48 89 5C 24 10 57 48 83 EC 20 0F B6 FA 48 8B D9 48 85 C9 74 27 E8 46 FD AC 00 48 85 C0 74 1D 4C"}, // SetRendererEnabled
-        {0x144A820, "40 53 48 81 EC 80 00 00 00 48 8B D9 48 85 C9 0F 84 DC 00 00 00 E8 26 26 01 00 48 85 C0 0F 84 CE"}, // Name
-        {0x1A258E80, "56 48 83 EC 20 48 89 CE 48 8B 49 10 48 85 C9 74 25 8B 05 69 33 61 EB 83 F8 FF 75 0F E8 9F 17 1F"}, // InstanceId
         {0x144AF50, "48 83 EC 28 8B D1 48 8B 0D F3 EA 35 04 48 85 C9 75 14 33 D2 48 8D 4C 24 38 E8 22 00 09 00 48 8B"}, // FromId
-        {0x1465000, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 17 E8 4D 7E FF FF 48 85 C0 74 0D 0F B6 80 F6 01 00 00 48"}, // ActiveSelf
-        {0x14492E0, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 24 E8 6D 3B 01 00 48 85 C0 74 1A 48 8B 90 A0 00 00 00 48"}, // Parent
-        {0x1449B40, "40 53 48 83 EC 20 48 8B D9 48 85 C9 74 16 E8 0D 33 01 00 48 85 C0 74 0C 8B 80 90 00 00 00 48 83"}, // ChildCount
-        {0x1449EA0, "48 89 5C 24 10 57 48 83 EC 20 48 63 FA 48 8B D9 48 85 C9 74 39 E8 A6 2F 01 00 48 85 C0 74 2F 85"}, // Child
         {0x1449CE0, "48 89 5C 24 18 57 48 83 EC 50 48 8B D9 48 89 54 24 60 48 8D 54 24 20 48 8D 4C 24 60 E8 AF A3 08"}, // FindTransform
         {0x1448DA0, "48 89 5C 24 08 57 48 83 EC 30 48 8B FA 48 8B D9 48 85 C9 74 30 E8 A6 40 01 00 48 85 C0 74 26 48"}, // ReadScale
         {0x1448BC0, "48 89 5C 24 08 57 48 83 EC 30 48 8B FA 48 8B D9 48 85 C9 74 30 E8 86 42 01 00 48 85 C0 74 26 48"}, // ReadLocalPosition
@@ -211,12 +190,11 @@ namespace Native
         {0x1A34AEC0, "56 57 53 48 83 EC 20 48 8B 79 28 48 85 FF 0F 84 EB 00 00 00 48 89 CE 44 8B 47 28 45 85 C0 7E 38"}, // RectDisable
         {0x1A34BAC0, "C6 41 30 01 C3 66 66 2E 0F 1F 84 00 00 00 00 00 48 C7 41 58 00 00 00 00 C6 41 30 01 C3 0F 1F 00"}, // RectParent
         {0x1A34BAD0, "48 C7 41 58 00 00 00 00 C6 41 30 01 C3 0F 1F 00 48 83 EC 28 48 85 C9 74 09 48 83 C4 28 E9 6E A3"}, // RectCanvas
-        {0x1449450, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 8B F2 48 8B D9 45 84 C0 74 16 48 85 C9 74 68 E8"}, // SetTransformParent
-        {0x1195EE50, "41 56 56 57 53 48 83 EC 28 4C 89 C7 49 89 D6 48 89 CB 80 3D B9 49 F0 F3 00 0F 85 9D 00 00 00 49"}, // BindSkillKey
-        {0xE77A9D0, "56 57 48 83 EC 28 48 89 CE 80 3D 49 D3 42 F7 00 0F 84 91 00 00 00 80 3D 2A A7 09 F7 00 0F 85 A2"}, // TeamPadKey
-        {0xCF56C20, "48 83 EC 28 41 89 D0 48 89 CA 80 3D 21 0D 88 F8 00 75 2E 45 85 C0 78 22 48 8B 42 18 48 85 C0 74"}, // MountedPrefab
-        {0xF533C10, "56 57 48 83 EC 28 48 89 CA 80 3D E8 4D 33 F6 00 75 76 48 8B 4A 40 48 85 C9 0F 84 8E 00 00 00 83"}, // TeamAcquire
-        {0x11989E00, "56 57 48 83 EC 28 48 89 CE 80 3D 41 DC E8 F3 00 0F 85 5D 03 00 00 48 89 F1 E8 D2 BE AD EF 48 85"}, // SkillAwake
+        {0x15D6FE0, "40 55 53 41 55 41 57 48 8D 6C 24 A8 48 81 EC 58 01 00 00 4C 8B EA 41 8B D8 48 8B 91 A0 00 00 00"}, // TransformSetParent
+        {0x1191230, "F3 0F 10 1A F3 0F 10 41 48 0F 2E C3 7A 29 75 27 F3 0F 10 41 4C 0F 2E 42 04 7A 1C 75 1A F3 0F 10"}, // CanvasRendererSetColor
+        {0x1190790, "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 33 D2 48 8B D9 E8 47 01 00 00 F3 0F 10 43 48 F3 0F"}, // CanvasRendererClear
+        {0x17AFE20, "40 53 48 83 EC 20 80 B9 24 03 00 00 00 48 8B D9 74 28 80 B9 25 03 00 00 00 74 1F 48 8B 49 40 48"}, // RendererUpdate
+        {0x19DC5D0, "40 53 48 83 EC 20 0F B6 81 F8 01 00 00 48 8B D9 3C FF 75 57 80 B9 F6 01 00 00 00 74 0E 8B 41 0C"}, // GameObjectIsActive
         {0x72040A0, "55 41 57 41 56 41 54 56 57 53 48 83 EC 40 48 8D 6C 24 40 48 C7 45 F0 FE FF FF FF 49 89 CF 80 3D 17 8A 97 FE 00 0F 84 AA"}, // TypeFromName
         {0x1A241530, "48 83 EC 38 44 88 44 24 20 48 C7 44 24 30 00 00 00 00 C6 44 24 28 00 45 31 C0 41 B1 01 E8 1E 36 22 E7 90 48 83 C4 38 C3"}, // DrawingComponentsInChildren
         {0x14646A0, "48 89 5C 24 10 57 48 83 EC 50 48 8B F9 48 85 D2 75 04 33 DB EB 0B 48 8B CA E8 12 79 05 FF 48 8B"}, // ComponentOfType

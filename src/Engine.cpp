@@ -1,4 +1,6 @@
 // HUD drawing and complete-region layouts use separate per-page caches.
+// Hierarchy traversal operates on Unity native C++ objects; visibility is
+// enforced on demand by intercepting CanvasRenderer and Renderer updates.
 #include "Engine.h"
 #include "ElementPolicy.h"
 #include "LayoutMath.h"
@@ -8,8 +10,10 @@
 #include "HotkeyInput.h"
 #include <MinHook.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <deque>
 #include <fstream>
 #include <iterator>
@@ -27,14 +31,9 @@ namespace HUD
         struct Color {float r,g,b,a;};
         using ObjectFn=void*(__fastcall*)(void*,void*);
         using StringFn=void*(__fastcall*)(const char*);
-        using IdFn=int(__fastcall*)(void*,void*);
         using ResolveFn=void*(__fastcall*)(int,void*);
         using NamedFn=void*(__fastcall*)(void*,void*,void*);
-        using ChildFn=void*(__fastcall*)(void*,int,void*);
-        using BoolGet=bool(__fastcall*)(void*,void*);
         using BoolSet=void(__fastcall*)(void*,bool,void*);
-        using FloatSet=void(__fastcall*)(void*,float,void*);
-        using ColorGet=void(__fastcall*)(void*,Color*,void*);
         using V2Get=void(__fastcall*)(void*,V2*,void*);
         using V2Set=void(__fastcall*)(void*,const V2*,void*);
         using V3Get=void(__fastcall*)(void*,V3*,void*);
@@ -47,19 +46,25 @@ namespace HUD
         using AddOptionFn=void*(__fastcall*)(void*,int,void*);
         using PrefabFn=void*(__fastcall*)(void*,int,void*,void*,void*);
         using RegistryFn=void*(__fastcall*)(void*);
+        using QuestInitFn=void(__fastcall*)(void*,void*,void*);
+        using NativeSetParentFn=bool(__fastcall*)(void*,void*,int);
+        using CRSetColorFn=void(__fastcall*)(void*,const Color*);
+        using CRClearFn=void(__fastcall*)(void*);
+        using RendererUpdateFn=void(__fastcall*)(void*);
+        using GameObjectIsActiveFn=bool(__fastcall*)(void*);
         struct Api
         {
             NamedFn componentOfType=nullptr;
             ObjectFn typeFromName=nullptr;
             void* (__fastcall* drawingComponentsInChildren)(void*,void*,bool,void*)=nullptr;
             RegistryFn canvasRegistry=nullptr,clipRegistry=nullptr;
-            StringFn stringNew=nullptr;ObjectFn find=nullptr,transform=nullptr,owner=nullptr,parent=nullptr,name=nullptr;
-            IdFn id=nullptr,count=nullptr;ResolveFn resolve=nullptr;NamedFn component=nullptr,childPath=nullptr;ChildFn child=nullptr;
-            BoolGet active=nullptr,rendererEnabled=nullptr;BoolSet setRendererEnabled=nullptr;
-            ColorGet color=nullptr;FloatSet setAlpha=nullptr;
+            GameObjectIsActiveFn gameObjectIsActive=nullptr;
+            StringFn stringNew=nullptr;
+            ObjectFn find=nullptr;
+            ResolveFn resolve=nullptr;
+            NamedFn component=nullptr,childPath=nullptr;
             V3Get scale=nullptr,local=nullptr;V3Set setScale=nullptr,setLocal=nullptr;
             V2Get position=nullptr;V2Set setPosition=nullptr;RectGet rect=nullptr;RotationGet rotation=nullptr;
-            void* (__fastcall* mountedPrefab)(void*,int,void*)=nullptr;
             AwakeFn maskDirty=nullptr,maskRebuild=nullptr,rectClip=nullptr;
         } api;
         std::shared_ptr<const UI::Settings> pending=std::make_shared<UI::Settings>(),settings;
@@ -74,10 +79,13 @@ namespace HUD
         EffectSetObjectFn originalEffectSetObject=nullptr;
         BoolSet originalEffectPlay=nullptr;
         AddOptionFn originalDialogAdd=nullptr,originalPickupAdd=nullptr;
-        using QuestInitFn=void(__fastcall*)(void*,void*,void*);
         QuestInitFn originalQuestContextInit=nullptr;
         size_t questOwnerField=0,questContextField=0;
         PrefabFn originalPrefabInstance=nullptr;
+        NativeSetParentFn originalSetParent=nullptr;
+        CRSetColorFn originalCRSetColor=nullptr;
+        CRClearFn originalCRClear=nullptr;
+        RendererUpdateFn originalRendererUpdate=nullptr;
         struct VisualEvent
         {
             int id;
@@ -117,35 +125,58 @@ namespace HUD
         thread_local bool applying=false;
         int rootId=0,rootTransformId=0,pageId=0;
         void* mainTransform=nullptr;
-        void* pagesTransform=nullptr;
-        void* canvasTransformToken=nullptr;
-        std::unordered_set<void*> externalHudRoots,directHudRoots;
-        std::unordered_set<void*> activeHudRoots;
-        bool checkSourcesAfterFilter=false;
+        void* mainNativeTransform=nullptr;
+        void* pagesNativeTransform=nullptr;
+        void* canvasNativeTransform=nullptr;
+        std::unordered_set<void*> externalHudNativeRoots,directHudNativeRoots,scopedLayoutNativeRoots;
+        std::unordered_set<void*> activeHudNativeRoots;
+        std::unordered_set<void*> visibilityNativeRoots;
+        bool checkSourcesAfterFilter=false,hasSourceRegions=false,allBindingsLoaded=false;
+        // L1-cache-resident 256-byte bloom filter (2048 bits) and 64-slot direct-mapped
+        // pointer cache to keep non-HUD misses (e.g. map drag) to ~2 ns with zero heap chasing.
+        struct PointerBloom
+        {
+            std::array<uint64_t,32> bits{};
+            static uint64_t Mix(const void* p) noexcept
+            {
+                uint64_t x=reinterpret_cast<uintptr_t>(p)>>4;
+                x^=x>>30;x*=0xbf58476d1ce4e5b9ULL;
+                x^=x>>27;x*=0x94d049bb133111ebULL;
+                return x^(x>>31);
+            }
+            void Clear() noexcept {bits.fill(0);}
+            void Insert(const void* p) noexcept
+            {
+                if(!p)return;
+                const uint64_t h=Mix(p);
+                const unsigned b1=static_cast<unsigned>(h&2047U);
+                const unsigned b2=static_cast<unsigned>((h>>11)&2047U);
+                bits[b1>>6]|=uint64_t{1}<<(b1&63U);
+                bits[b2>>6]|=uint64_t{1}<<(b2&63U);
+            }
+            bool MayContain(const void* p) const noexcept
+            {
+                if(!p)return false;
+                const uint64_t h=Mix(p);
+                const unsigned b1=static_cast<unsigned>(h&2047U);
+                const unsigned b2=static_cast<unsigned>((h>>11)&2047U);
+                return ((bits[b1>>6]>>(b1&63U)) & (bits[b2>>6]>>(b2&63U)) & 1ULL)!=0;
+            }
+        };
+        struct PointerCache64
+        {
+            std::array<void*,64> slots{};
+            static size_t Index(const void* p) noexcept {return static_cast<size_t>(PointerBloom::Mix(p)&63U);}
+            void Clear() noexcept {slots.fill(nullptr);}
+            bool Contains(const void* p) const noexcept {return p && slots[Index(p)]==p;}
+            void Insert(void* p) noexcept {if(p)slots[Index(p)]=p;}
+        };
+        PointerBloom hiddenCanvasBloom,hiddenRendererBloom,hiddenBelowBloom,maskBelowBloom,visRootBloom;
+        PointerCache64 nonVisParentCache,nonHudParentCache;
+        std::unordered_map<void*,std::pair<int,int>> hiddenEffectsScanned;
         std::vector<int> layoutIds;
         std::vector<int> maintainedLayouts;
         std::unordered_map<std::string,int> layoutPaths;
-        // Only concrete transforms on the current main page enter these bindings.
-        struct CombatBindings
-        {
-            std::unordered_map<void*,std::string> areas;
-            struct Branch {int id;std::string path;};
-            std::unordered_map<void*,Branch> fallbacks;
-            std::unordered_set<void*> branches;
-            std::unordered_map<void*,bool> slotParents;
-            std::unordered_map<void*,int> units,hints;
-            std::unordered_map<void*,int> hintMembers,knownKeys,hintAncestors;
-            std::unordered_map<int,std::pair<int,void*>> rowDigits;
-            std::unordered_set<void*> visibleAreas;
-            std::unordered_map<int,void*> reportedKeys,moved;
-            std::unordered_map<int,std::pair<void*,bool>> createdUnits;
-            // Only sources actually reported by Unity are indexed. A mount and its subsequent
-            // plays use the same Transform even when different components report the event.
-            struct Route {int id;std::vector<void*> chain;};
-            std::unordered_map<void*,Route> routes;
-            std::unordered_map<void*,std::unordered_set<void*>> routedBelow;
-            bool hierarchyChanged=false,detached=false;
-        } combat;
         uint32_t effectiveMask=0;
         std::vector<Region> regions;
         struct Record
@@ -156,13 +187,34 @@ namespace HUD
             std::vector<std::pair<int,int>> chain;
             bool registryMasks=false;
             bool renderer=false,rect=false,rectKnown=false,layoutTarget=false,layoutOnly=false,layoutRoot=false,marginRoot=false,scaleRoot=false,applyScale=false;
-            bool alphaChanged=false,rendererChanged=false;
-            float alpha=1;bool enabled=true;
             Layout layout;V3 local{};V2 currentPosition{},canvasShift{};float factor=1;
             void* token=nullptr;void* objectToken=nullptr;void* graphicToken=nullptr;void* smoothMaskToken=nullptr;void* rectMaskToken=nullptr;void* layoutSourceToken=nullptr;
         };
         std::unordered_map<int,Record> records;
         std::unordered_set<int> maskRecords;
+        // Event-driven visibility tables keyed by live Unity native object pointers.
+        struct HiddenCanvas
+        {
+            int id=0;
+            void* managedToken=nullptr;
+            float savedAlpha=1.f;
+            bool modified=false;
+            std::vector<void*> ancestors;
+        };
+        struct HiddenRenderer
+        {
+            int id=0;
+            void* managedToken=nullptr;
+            std::vector<void*> ancestors;
+        };
+        std::unordered_map<void*,HiddenCanvas> hiddenCanvases;
+        std::unordered_map<void*,HiddenRenderer> hiddenRenderers;
+        std::unordered_map<int,void*> hiddenNativeById;
+        std::unordered_map<void*,std::unordered_set<void*>> hiddenCanvasBelow,hiddenRendererBelow;
+        std::atomic<bool> hasHiddenCanvases{false},hasHiddenRenderers{false};
+        struct ReparentNotice {int id;void* nativeTransform;};
+        std::vector<ReparentNotice> pendingReparents;
+        std::vector<int> releasedHiddenIds;
         uint64_t frameGeneration=1;
         template<class T> struct FrameCache
         {
@@ -176,17 +228,15 @@ namespace HUD
             void Store(int id,T value){entries[static_cast<unsigned>(id)%entries.size()]={frameGeneration,id,value};}
         };
         FrameCache<void*> resolved;
-        FrameCache<int> parents;
-        FrameCache<bool> activeCache;
         std::unordered_map<int,Matrix> matrices;
         std::unordered_map<int,Record*> layoutByTransform;
         std::unordered_set<int> invalidMatrices;
-        struct KeyHintState {void* teamPcGroup=nullptr;bool isHint=false;};
+        struct KeyHintState {void* teamPcGroupNative=nullptr;bool isHint=false;};
         struct Node
         {
             int transform=0,object=0,graphic=0;
             uint64_t discoveredFrame=0;
-            void* transformToken=nullptr;
+            void* nativeTransform=nullptr;
             void* graphicToken=nullptr;
             void* canvasToken=nullptr;
             void* smoothMaskToken=nullptr;
@@ -203,13 +253,12 @@ namespace HUD
         std::vector<bool> boundFields;
         std::unordered_map<std::string,UnitBinding> unitBindings;
         std::unordered_set<int> visibilityDirty,layoutDirty,added;
-        std::unordered_set<int> hiddenDrawings;
         std::unordered_set<std::string> partialRegions;
         size_t nextNodeSweep=512,nextRecordSweep=512;
         constexpr size_t NodeLimit=8192,RecordLimit=4096;
         // Shape changes may arrive without Graphic activation (e.g. a renderer-only
         // hint). Inspect these descendants incrementally; direct graphics stay urgent.
-        struct StructuralProbe {int id;void* token;unsigned depth;};
+        struct StructuralProbe {int id;void* nativeTransform;unsigned depth;};
         std::deque<StructuralProbe> pendingStructuralNodes;
         std::unordered_map<int,void*> queuedStructuralNodes;
         uint64_t lastSweep=0;
@@ -219,7 +268,87 @@ namespace HUD
         template<class Fn> bool Guard(Fn&& fn)
         {__try{fn();return true;}__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
 
-        int Id(void* object){return object?api.id(object,nullptr):0;}
+        template<class T> T ReadField(const void* value,size_t offset)
+        {return *reinterpret_cast<const T*>(static_cast<const unsigned char*>(value)+offset);}
+        template<class T> void WriteField(void* value,size_t offset,T data)
+        {*reinterpret_cast<T*>(static_cast<unsigned char*>(value)+offset)=data;}
+
+        // Native Unity C++ object accessors avoid IL2CPP wrapper allocations and string conversions.
+        void* NativePtr(const void* managed){return managed?ReadField<void*>(managed,Native::Unity72::ManagedCachedPtr):nullptr;}
+        int NativeId(const void* native){return native?ReadField<int32_t>(native,Native::Unity72::ObjectInstanceId):0;}
+        int Id(const void* managed){return NativeId(NativePtr(managed));}
+        void* NativeOwner(const void* nativeComp){return nativeComp?ReadField<void*>(nativeComp,Native::Unity72::ComponentGameObject):nullptr;}
+        void* NativeTransformOf(const void* nativeGO)
+        {
+            if(!nativeGO || ReadField<int32_t>(nativeGO,Native::Unity72::GameObjectComponentCount)<=0)return nullptr;
+            const auto* comps=ReadField<const unsigned char*>(nativeGO,Native::Unity72::GameObjectComponents);
+            return comps?ReadField<void*>(comps,0x08):nullptr;
+        }
+        void* NativeTransformFromManaged(const void* managed,bool gameObject)
+        {
+            void* native=NativePtr(managed);
+            if(!native)return nullptr;
+            void* go=gameObject?native:NativeOwner(native);
+            return NativeTransformOf(go);
+        }
+        void* NativeParent(const void* nativeTransform){return nativeTransform?ReadField<void*>(nativeTransform,Native::Unity72::TransformParent):nullptr;}
+        int NativeChildCount(const void* nativeTransform){return nativeTransform?ReadField<int32_t>(nativeTransform,Native::Unity72::TransformChildCount):0;}
+        void* NativeChild(const void* nativeTransform,int index)
+        {
+            if(!nativeTransform || index<0 || index>=NativeChildCount(nativeTransform))return nullptr;
+            void* const* children=ReadField<void* const*>(nativeTransform,Native::Unity72::TransformChildren);
+            return children?children[index]:nullptr;
+        }
+        bool NativeActiveSelf(const void* nativeGO){return nativeGO && ReadField<uint8_t>(nativeGO,Native::Unity72::GameObjectActiveSelf)!=0;}
+        bool NativeIsActive(void* nativeGO)
+        {
+            if(!nativeGO)return false;
+            const uint8_t cached=ReadField<uint8_t>(nativeGO,Native::Unity72::GameObjectActiveCached);
+            if(cached!=0xFF)return cached!=0;
+            return api.gameObjectIsActive?api.gameObjectIsActive(nativeGO):NativeActiveSelf(nativeGO);
+        }
+        std::string_view NativeNameView(const void* nativeGO)
+        {
+            const char* name=nativeGO?ReadField<const char*>(nativeGO,Native::Unity72::GameObjectName):nullptr;
+            if(!name || !*name)return {};
+            return {name,::strnlen(name,512)};
+        }
+        std::string_view NativeTransformName(const void* nativeTransform){return NativeNameView(NativeOwner(nativeTransform));}
+        std::string NativePath(void* nativeTransform,void* nativeAnchor)
+        {
+            if(!nativeTransform || !nativeAnchor)return {};
+            std::array<std::string_view,48> parts;
+            size_t count=0,total=0;
+            void* t=nativeTransform;
+            for(;t && t!=nativeAnchor && count<parts.size();t=NativeParent(t))
+            {
+                const auto name=NativeTransformName(t);
+                if(name.empty())return {};
+                parts[count++]=name;
+                total+=name.size();
+            }
+            if(t!=nativeAnchor)return {};
+            if(!count)return {};
+            std::string path;
+            path.reserve(total+count-1);
+            for(size_t i=count;i-->0;)
+            {
+                if(i+1<count)path.push_back('/');
+                path.append(parts[i].data(),parts[i].size());
+            }
+            return path;
+        }
+        bool NativeChainIntact(void* nativeTransform,const std::vector<std::pair<int,int>>& chain)
+        {
+            void* t=nativeTransform;
+            for(const auto& edge:chain)
+            {
+                if(!t || NativeId(t)!=edge.first)return false;
+                t=NativeParent(t);
+                if(NativeId(t)!=edge.second)return false;
+            }
+            return true;
+        }
         void* Resolve(int id)
         {
             if(!id)return nullptr;
@@ -229,18 +358,14 @@ namespace HUD
         void ClearFrame(){++frameGeneration;matrices.clear();invalidMatrices.clear();layoutByTransform.clear();}
         int Parent(int transform)
         {
-            if(const auto* cached=parents.Find(transform))return *cached;
-            auto* t=Resolve(transform);auto* p=t?api.parent(t,nullptr):nullptr;const int parent=Id(p);
-            if(parent)resolved.Store(parent,p);
-            parents.Store(transform,parent);return parent;
+            auto* managed=Resolve(transform);
+            return NativeId(NativeParent(NativePtr(managed)));
         }
-        bool Active(int transform,int depth=0)
+        bool Active(int transform)
         {
-            if(!transform)return true;if(depth>48)return false;
-            if(const auto* cached=activeCache.Find(transform))return *cached;
-            auto* t=Resolve(transform);auto* object=t?api.owner(t,nullptr):nullptr;
-            const bool active=object && api.active(object,nullptr) && Active(Parent(transform),depth+1);
-            activeCache.Store(transform,active);return active;
+            if(!transform)return true;
+            auto* managed=Resolve(transform);
+            return NativeIsActive(NativeOwner(NativePtr(managed)));
         }
         void* HudComponentType(std::string_view name)
         {
@@ -253,13 +378,10 @@ namespace HUD
                 {"MonoNearbyTrackableQuestHint",{"MoleMole.MonoNearbyTrackableQuestHint, Assembly-CSharp-firstpass"}},
                 {"MonoControlElement",{"MoleMole.MonoControlElement, Assembly-CSharp-firstpass"}},
                 {"MonoTeamBtn",{"MoleMole.MonoTeamBtn, Assembly-CSharp-firstpass"}},
-                {"MonoActionPanelContainer",{"MoleMole.MonoActionPanelContainer, Assembly-CSharp-firstpass"}},
                 {"MonoQuestHintActiveController",{"MoleMole.MonoQuestHintActiveController, Assembly-CSharp"}},
                 {"MonoHandbookQuestGuideHint",{"MoleMole.MonoHandbookQuestGuideHint, Assembly-CSharp"}},
                 {"MonoReturnToQuestBtn",{"MoleMole.MonoReturnToQuestBtn, Assembly-CSharp"}},
                 {"MonoInLevelMainPage",{"MoleMole.MonoInLevelMainPage, Assembly-CSharp"}},
-                {"MonoActionBtnPanel",{"MoleMole.MonoActionBtnPanel, Assembly-CSharp"}},
-                {"MonoTeamButtonContainer",{"MoleMole.MonoTeamButtonContainer, Assembly-CSharp"}},
                 {"MonoInteePanel",{"MoleMole.MonoInteePanel, Assembly-CSharp"}},
                 {"Graphic",{"UnityEngine.UI.Graphic, UnityEngine.UI"}},
                 {"Image",{"UnityEngine.UI.Image, UnityEngine.UI"}},
@@ -268,7 +390,17 @@ namespace HUD
                 {"SmoothMask",{"UnityEngine.UI.SmoothMask, UnityEngine.UI"}},
                 {"RectMask2D",{"UnityEngine.UI.RectMask2D, UnityEngine.UI"}},
                 {"SimpleText",{"UnityEngine.UI.SimpleText, Assembly-CSharp-firstpass"}},
+                {"RectTransform",{"UnityEngine.RectTransform, UnityEngine.CoreModule"}},
+                {"CanvasRenderer",{"UnityEngine.CanvasRenderer, UnityEngine.UIModule"}},
                 {"Renderer",{"UnityEngine.Renderer, UnityEngine.CoreModule"}},
+                {"ParticleSystemRenderer",{"UnityEngine.ParticleSystemRenderer, UnityEngine.ParticleSystemModule"}},
+                {"MeshRenderer",{"UnityEngine.MeshRenderer, UnityEngine.CoreModule"}},
+                {"SkinnedMeshRenderer",{"UnityEngine.SkinnedMeshRenderer, UnityEngine.CoreModule"}},
+                {"TrailRenderer",{"UnityEngine.TrailRenderer, UnityEngine.CoreModule"}},
+                {"LineRenderer",{"UnityEngine.LineRenderer, UnityEngine.CoreModule"}},
+                {"SpriteRenderer",{"UnityEngine.SpriteRenderer, UnityEngine.CoreModule"}},
+                {"BillboardRenderer",{"UnityEngine.BillboardRenderer, UnityEngine.CoreModule"}},
+                {"GPUParticleSystemRenderer",{"UnityEngine.GPUParticleSystemRenderer, UnityEngine.GPUParticlesModule"}},
             };
             const auto it=types.find(name);
             if(it==types.end() || !api.typeFromName)return nullptr;
@@ -288,10 +420,6 @@ namespace HUD
                 if(auto* reflected=HudComponentType(type))return api.componentOfType(object,reflected,nullptr);
             auto* text=api.stringNew(type);return text?api.component(object,text,nullptr):nullptr;
         }
-        // Native type names resolve through a hash table, but script names make
-        // Unity scan every loaded MonoScript. UGUI graphics require CanvasRenderer;
-        // masks, key markers and quest hints live on RectTransforms. Check the
-        // native component first so unrelated effect nodes avoid script scans.
         void* GraphicOf(void* object,void** canvasOut=nullptr,void* knownGraphic=nullptr)
         {
             auto* canvas=Component(object,"CanvasRenderer");
@@ -302,12 +430,10 @@ namespace HUD
         void* UiComponent(void* object,bool rect,const char* type){return rect?Component(object,type):nullptr;}
         bool HasRect(void* object){return Component(object,"RectTransform")!=nullptr;}
         struct DrawingMasks {void* smooth=nullptr;void* rectangular=nullptr;};
-        DrawingMasks FindDrawingMasks(void* object,void* transform,bool rect,bool hasDrawing)
+        DrawingMasks FindDrawingMasks(void* object,void* nativeTransform,bool rect,bool hasDrawing)
         {
             if(!rect)return {};
-            const bool hasChildren=api.count(transform,nullptr)>0;
-            // SmoothMask can fill the graphic on the same node. RectMask2D
-            // clips descendants, so a childless rectangle needs no refresh.
+            const bool hasChildren=NativeChildCount(nativeTransform)>0;
             return {
                 UiComponent(object,hasDrawing || hasChildren,"SmoothMask"),
                 UiComponent(object,hasChildren,"RectMask2D")
@@ -326,72 +452,64 @@ namespace HUD
             if(klass && expectedGraphicClasses.size()<1024)expectedGraphicClasses.emplace(klass,expected);
             return expected;
         }
-        KeyHintState FindKeyHint(int transformId, std::string_view path, std::string_view area)
+        KeyHintState FindKeyHint(int transformId,void* nativeTransform,std::string_view path,std::string_view area)
         {
-            if(!transformId || path==area)return {};
-            if(const auto hint=combat.hints.find(Resolve(transformId));hint!=combat.hints.end() && hint->second==transformId)return {nullptr,true};
-            const int parentId=Parent(transformId);
-            const auto parentPath=path.substr(0,path.rfind('/'));
+            if(!transformId || !nativeTransform || path==area)return {};
+            void* parentNative=NativeParent(nativeTransform);
+            const int parentId=NativeId(parentNative);
+            const auto slash=path.rfind('/');
+            const auto parentPath=slash==std::string_view::npos?std::string_view{}:path.substr(0,slash);
             const auto parent=nodes.find(parentId);
-            auto state=parent!=nodes.end() && parent->second.path==parentPath
-                ?parent->second.keyHint:FindKeyHint(parentId,parentPath,area);
+            auto state=parent!=nodes.end() && parent->second.nativeTransform==parentNative && parent->second.path==parentPath
+                ?parent->second.keyHint:FindKeyHint(parentId,parentNative,parentPath,area);
             if(state.isHint)return state;
 
-            auto* transform=Resolve(transformId);
-            if(!transform)return state;
-            auto* object=api.owner(transform,nullptr);
-            const bool rect=object && HasRect(object);
-            state.isHint=transform==state.teamPcGroup || UiComponent(object,rect,"MonoControlElement")!=nullptr;
-            if(!state.isHint && !state.teamPcGroup && rect && area==TeamHudPath)
+            void* nativeGO=NativeOwner(nativeTransform);
+            auto* object=Resolve(NativeId(nativeGO));
+            if(!object)return state;
+            const bool rect=HasRect(object);
+            state.isHint=nativeTransform==state.teamPcGroupNative || UiComponent(object,rect,"MonoControlElement")!=nullptr;
+            if(!state.isHint && !state.teamPcGroupNative && rect && area==TeamHudPath)
             {
                 // MonoTeamBtn serializes its keyboard number separately from the controller hint.
                 if(auto* row=static_cast<unsigned char*>(Component(object,"MonoTeamBtn")))
-                    state.teamPcGroup=*reinterpret_cast<void**>(row+Native::Combat72::TeamPcGroup);
+                    state.teamPcGroupNative=NativePtr(ReadField<void*>(row,Native::Unity72::TeamPcGroup));
             }
             return state;
-        }
-        std::string Name(void* object)
-        {
-            auto* s=static_cast<const unsigned char*>(api.name(object,nullptr));if(!s)return {};
-            const int count=*reinterpret_cast<const int*>(s+16);if(count<=0 || count>512)return {};
-            const auto* chars=reinterpret_cast<const wchar_t*>(s+20);
-            const int bytes=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,chars,count,nullptr,0,nullptr,nullptr);if(bytes<=0)return {};
-            std::string result(static_cast<size_t>(bytes),'\0');WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,chars,count,result.data(),bytes,nullptr,nullptr);return result;
-        }
-        std::string Path(void* transform,void* anchor)
-        {
-            std::string path;
-            for(unsigned depth=0;transform && transform!=anchor && depth<48;++depth)
-            {const auto name=Name(transform);if(name.empty())return {};path=name+(path.empty()?"":"/"+path);transform=api.parent(transform,nullptr);}
-            return transform==anchor?path:std::string{};
         }
         void* Find(const char* path)
         {auto* text=api.stringNew(path);return text?api.find(text,nullptr):nullptr;}
         void* Relative(void* anchor,const std::string& path)
         {auto* text=api.stringNew(path.c_str());return anchor && text?api.childPath(anchor,text,nullptr):nullptr;}
         // GameObject.Find walks scene roots; keep the UI canvas while its ID is live.
-        int canvasTransformId=0;void* canvasTransformCache=nullptr;
-        void* CanvasTransform()
+        int canvasTransformId=0;void* canvasTransformCache=nullptr;void* canvasNativeCache=nullptr;
+        void* CanvasNativeTransform()
         {
-            if(canvasTransformId && Resolve(canvasTransformId)==canvasTransformCache)return canvasTransformCache;
-            auto* canvas=Find("/Canvas");auto* transform=canvas?api.transform(canvas,nullptr):nullptr;
-            canvasTransformId=Id(transform);canvasTransformCache=transform;
-            return transform;
+            if(canvasTransformId && Resolve(canvasTransformId)==canvasTransformCache && NativePtr(canvasTransformCache)==canvasNativeCache)
+                return canvasNativeCache;
+            auto* canvas=Find("/Canvas");
+            auto* nativeT=NativeTransformFromManaged(canvas,true);
+            canvasTransformId=NativeId(nativeT);
+            canvasTransformCache=Resolve(canvasTransformId);
+            canvasNativeCache=nativeT;
+            return nativeT;
         }
         bool Identity(const Record& record,bool full=false)
         {
             auto* component=Resolve(record.id);auto* object=Resolve(record.object);auto* anchor=Resolve(record.anchor);
-            // A component's GameObject is fixed for its lifetime. A pooled
-            // object's parent can change, so its parent chain is checked below.
             if(!component || component!=record.token || !object || object!=record.objectToken || !anchor)return false;
+            void* nativeComp=NativePtr(component);
+            if(!nativeComp || NativeId(nativeComp)!=record.id)return false;
             if(!record.renderer && Resolve(record.graphic)!=record.graphicToken)return false;
-            for(const auto& pair:record.chain)if(!Resolve(pair.first) || Parent(pair.first)!=pair.second)return false;
+            void* nativeT=NativeTransformOf(NativeOwner(nativeComp));
+            if(!nativeT || NativeId(nativeT)!=record.transform || !NativeChainIntact(nativeT,record.chain))return false;
             if(full)
             {
-                auto* anchorTransform=Resolve(record.anchorTransform);auto* transform=Resolve(record.transform);
+                auto* anchorManaged=Resolve(record.anchorTransform);
+                void* anchorNative=NativePtr(anchorManaged);
                 const auto relative=record.scopePath.empty()?record.path:
                     (record.path==record.scopePath?std::string{}:record.path.substr(record.scopePath.size()+1));
-                if(!anchorTransform || !transform || Path(transform,anchorTransform)!=relative)return false;
+                if(!anchorNative || (relative.empty()?nativeT!=anchorNative:NativePath(nativeT,anchorNative)!=relative))return false;
                 if(!record.renderer && Resolve(record.graphic)!=record.graphicToken)return false;
             }
             return true;
@@ -414,21 +532,206 @@ namespace HUD
             if(record.smoothMask || record.rectMask)maskRecords.insert(record.id);
             else maskRecords.erase(record.id);
         }
+        // Event-driven visibility helpers.
+        std::vector<void*> CollectHiddenAncestors(void* nativeTransform)
+        {
+            std::vector<void*> ancestors;
+            for(void* t=nativeTransform;t && t!=mainNativeTransform && t!=pagesNativeTransform && t!=canvasNativeTransform && ancestors.size()<48;t=NativeParent(t))
+                ancestors.push_back(t);
+            return ancestors;
+        }
+        void LinkHiddenBelow(std::unordered_map<void*,std::unordered_set<void*>>& below,void* nativeComp,const std::vector<void*>& ancestors)
+        {
+            for(void* t:ancestors){below[t].insert(nativeComp);hiddenBelowBloom.Insert(t);}
+        }
+        void RebuildHiddenBlooms()
+        {
+            hiddenCanvasBloom.Clear();
+            for(const auto& [ptr,_]:hiddenCanvases)hiddenCanvasBloom.Insert(ptr);
+            hiddenRendererBloom.Clear();
+            for(const auto& [ptr,_]:hiddenRenderers)hiddenRendererBloom.Insert(ptr);
+            hiddenBelowBloom.Clear();
+            for(const auto& [ptr,_]:hiddenCanvasBelow)hiddenBelowBloom.Insert(ptr);
+            for(const auto& [ptr,_]:hiddenRendererBelow)hiddenBelowBloom.Insert(ptr);
+        }
+        void UnlinkHiddenBelow(std::unordered_map<void*,std::unordered_set<void*>>& below,void* nativeComp,const std::vector<void*>& ancestors)
+        {
+            for(void* t:ancestors)
+            {
+                auto it=below.find(t);
+                if(it==below.end())continue;
+                it->second.erase(nativeComp);
+                if(it->second.empty())below.erase(it);
+            }
+        }
+        void SuppressNativeRenderer(void* nativeRenderer)
+        {
+            if(!nativeRenderer || !originalRendererUpdate)return;
+            if(ReadField<int32_t>(nativeRenderer,Native::Unity72::RendererSceneHandle)==-1)return;
+            const uint8_t orig=ReadField<uint8_t>(nativeRenderer,Native::Unity72::RendererEnabled);
+            WriteField<uint8_t>(nativeRenderer,Native::Unity72::RendererEnabled,0);
+            originalRendererUpdate(nativeRenderer);
+            WriteField<uint8_t>(nativeRenderer,Native::Unity72::RendererEnabled,orig);
+        }
+        void ReleaseCanvasEntry(void* nativeComp,HiddenCanvas entry,bool restoreVisual)
+        {
+            UnlinkHiddenBelow(hiddenCanvasBelow,nativeComp,entry.ancestors);
+            if(auto byId=hiddenNativeById.find(entry.id);byId!=hiddenNativeById.end() && byId->second==nativeComp)
+                hiddenNativeById.erase(byId);
+            hasHiddenCanvases.store(!hiddenCanvases.empty(),std::memory_order_release);
+            if(!restoreVisual || !entry.modified || !originalCRSetColor)return;
+            Guard([&]{
+                auto* managed=api.resolve(entry.id,nullptr);
+                if(!managed || managed!=entry.managedToken || NativePtr(managed)!=nativeComp || NativeId(nativeComp)!=entry.id)return;
+                Color current=ReadField<Color>(nativeComp,Native::Unity72::CanvasRendererColor);
+                if(Near(current.a,0.f,.00001f))
+                {
+                    current.a=entry.savedAlpha;
+                    originalCRSetColor(nativeComp,&current);
+                }
+            });
+        }
+        void ReleaseRendererEntry(void* nativeComp,HiddenRenderer entry,bool restoreVisual)
+        {
+            UnlinkHiddenBelow(hiddenRendererBelow,nativeComp,entry.ancestors);
+            if(auto byId=hiddenNativeById.find(entry.id);byId!=hiddenNativeById.end() && byId->second==nativeComp)
+                hiddenNativeById.erase(byId);
+            hasHiddenRenderers.store(!hiddenRenderers.empty(),std::memory_order_release);
+            if(!restoreVisual || !originalRendererUpdate)return;
+            Guard([&]{
+                auto* managed=api.resolve(entry.id,nullptr);
+                if(!managed || managed!=entry.managedToken || NativePtr(managed)!=nativeComp || NativeId(nativeComp)!=entry.id)return;
+                originalRendererUpdate(nativeComp);
+            });
+        }
+        void UnhideById(int id,bool restoreVisual=true)
+        {
+            const auto byId=hiddenNativeById.find(id);
+            if(byId==hiddenNativeById.end())return;
+            void* nativeComp=byId->second;
+            if(auto it=hiddenCanvases.find(nativeComp);it!=hiddenCanvases.end() && it->second.id==id)
+            {
+                auto entry=std::move(it->second);
+                hiddenCanvases.erase(it);
+                ReleaseCanvasEntry(nativeComp,std::move(entry),restoreVisual);
+                return;
+            }
+            if(auto it=hiddenRenderers.find(nativeComp);it!=hiddenRenderers.end() && it->second.id==id)
+            {
+                auto entry=std::move(it->second);
+                hiddenRenderers.erase(it);
+                ReleaseRendererEntry(nativeComp,std::move(entry),restoreVisual);
+                return;
+            }
+            hiddenNativeById.erase(byId);
+        }
+        void HideDrawing(const Record& r)
+        {
+            if(restored || faulted.load() || r.layoutOnly)return;
+            if(!Identity(r))return;
+            void* nativeComp=NativePtr(r.token);
+            if(!nativeComp || NativeId(nativeComp)!=r.id)return;
+            void* nativeTransform=NativeTransformOf(NativeOwner(nativeComp));
+            if(!nativeTransform)return;
+            auto ancestors=CollectHiddenAncestors(nativeTransform);
+            if(r.renderer)
+            {
+                auto it=hiddenRenderers.find(nativeComp);
+                if(it!=hiddenRenderers.end())
+                {
+                    if(it->second.id!=r.id)
+                    {
+                        hiddenNativeById.erase(it->second.id);
+                        UnlinkHiddenBelow(hiddenRendererBelow,nativeComp,it->second.ancestors);
+                        it->second={r.id,r.token,std::move(ancestors)};
+                        LinkHiddenBelow(hiddenRendererBelow,nativeComp,it->second.ancestors);
+                    }
+                    else if(it->second.ancestors!=ancestors)
+                    {
+                        UnlinkHiddenBelow(hiddenRendererBelow,nativeComp,it->second.ancestors);
+                        it->second.ancestors=std::move(ancestors);
+                        LinkHiddenBelow(hiddenRendererBelow,nativeComp,it->second.ancestors);
+                    }
+                }
+                else
+                {
+                    auto [ins,ok]=hiddenRenderers.emplace(nativeComp,HiddenRenderer{r.id,r.token,std::move(ancestors)});
+                    LinkHiddenBelow(hiddenRendererBelow,nativeComp,ins->second.ancestors);
+                }
+                hiddenNativeById[r.id]=nativeComp;
+                hiddenRendererBloom.Insert(nativeComp);
+                hasHiddenRenderers.store(true,std::memory_order_release);
+                Guard([&]{SuppressNativeRenderer(nativeComp);});
+            }
+            else
+            {
+                auto it=hiddenCanvases.find(nativeComp);
+                if(it!=hiddenCanvases.end())
+                {
+                    if(it->second.id!=r.id)
+                    {
+                        hiddenNativeById.erase(it->second.id);
+                        UnlinkHiddenBelow(hiddenCanvasBelow,nativeComp,it->second.ancestors);
+                        const Color current=ReadField<Color>(nativeComp,Native::Unity72::CanvasRendererColor);
+                        it->second={r.id,r.token,std::isfinite(current.a)?current.a:1.f,false,std::move(ancestors)};
+                        LinkHiddenBelow(hiddenCanvasBelow,nativeComp,it->second.ancestors);
+                    }
+                    else if(it->second.ancestors!=ancestors)
+                    {
+                        UnlinkHiddenBelow(hiddenCanvasBelow,nativeComp,it->second.ancestors);
+                        it->second.ancestors=std::move(ancestors);
+                        LinkHiddenBelow(hiddenCanvasBelow,nativeComp,it->second.ancestors);
+                    }
+                }
+                else
+                {
+                    const Color current=ReadField<Color>(nativeComp,Native::Unity72::CanvasRendererColor);
+                    auto [ins,ok]=hiddenCanvases.emplace(nativeComp,HiddenCanvas{r.id,r.token,std::isfinite(current.a)?current.a:1.f,false,std::move(ancestors)});
+                    LinkHiddenBelow(hiddenCanvasBelow,nativeComp,ins->second.ancestors);
+                    it=ins;
+                }
+                hiddenNativeById[r.id]=nativeComp;
+                hiddenCanvasBloom.Insert(nativeComp);
+                hasHiddenCanvases.store(true,std::memory_order_release);
+                Guard([&]{
+                    Color current=ReadField<Color>(nativeComp,Native::Unity72::CanvasRendererColor);
+                    if(std::isfinite(current.a) && !Near(current.a,0.f,.00001f))
+                    {
+                        it->second.savedAlpha=current.a;
+                        it->second.modified=true;
+                        current.a=0.f;
+                        originalCRSetColor(nativeComp,&current);
+                    }
+                });
+            }
+        }
+        void RestoreAllHidden()
+        {
+            auto canvases=std::move(hiddenCanvases);
+            auto renderers=std::move(hiddenRenderers);
+            hiddenCanvases.clear();hiddenRenderers.clear();
+            hiddenCanvasBelow.clear();hiddenRendererBelow.clear();
+            hiddenNativeById.clear();hiddenEffectsScanned.clear();
+            hiddenCanvasBloom.Clear();hiddenRendererBloom.Clear();hiddenBelowBloom.Clear();
+            nonVisParentCache.Clear();
+            hasHiddenCanvases.store(false,std::memory_order_release);
+            hasHiddenRenderers.store(false,std::memory_order_release);
+            for(auto& [nativeComp,entry]:canvases)ReleaseCanvasEntry(nativeComp,std::move(entry),true);
+            for(auto& [nativeComp,entry]:renderers)ReleaseRendererEntry(nativeComp,std::move(entry),true);
+        }
         // Both 7.2 clients keep enabled masks in IndexedSet<T>. Its List<T>
         // holds the managed array at 0x10 and logical size at 0x18.
-        template<class T> T ReadField(void* value,size_t offset)
-        {return *reinterpret_cast<T*>(static_cast<unsigned char*>(value)+offset);}
         struct TrackedMask
         {
             void* token=nullptr;
             bool rectangular=false;
-            std::vector<void*> ancestors;
+            std::vector<void*> ancestors; // native Transform*
         };
         struct MaskOwnership
         {
             bool seeded=false;
             std::unordered_map<int,TrackedMask> masks;
-            std::unordered_map<void*,std::unordered_set<int>> below;
+            std::unordered_map<void*,std::unordered_set<int>> below; // native Transform* -> mask IDs
             std::unordered_set<int> pending;
         } maskOwnership;
         void UnlinkMask(int id,TrackedMask& mask)
@@ -442,10 +745,26 @@ namespace HUD
             }
             mask.ancestors.clear();
         }
+        bool IsHudMaskTransform(void* nativeT)
+        {
+            if(!nativeT || !mainNativeTransform)return false;
+            const bool hasScoped=!scopedLayoutNativeRoots.empty();
+            for(void* t=nativeT;t;t=NativeParent(t))
+            {
+                if(t==mainNativeTransform)return true;
+                if(hasScoped && scopedLayoutNativeRoots.count(t))return true;
+                if(t==pagesNativeTransform || t==canvasNativeTransform)return false;
+            }
+            return false;
+        }
         void TrackMask(void* mask,bool rectangular)
         {
+            void* nativeT=NativeTransformFromManaged(mask,false);
+            if(!IsHudMaskTransform(nativeT))return;
             const int id=Id(mask);
             if(!id)return;
+            auto it=maskOwnership.masks.find(id);
+            if(it!=maskOwnership.masks.end() && it->second.token==mask && !it->second.ancestors.empty())return;
             auto& entry=maskOwnership.masks[id];
             if(entry.token!=mask)UnlinkMask(id,entry);
             entry.token=mask;entry.rectangular=rectangular;
@@ -467,9 +786,7 @@ namespace HUD
             const int count=ReadField<int>(list,0x18);
             if(count<=0 || !array || static_cast<size_t>(count)>ReadField<size_t>(array,0x18))return;
             for(int i=0;i<count;++i)
-            {
                 TrackMask(ReadField<void*>(array,0x20+sizeof(void*)*i),rectangular);
-            }
         }
         void SeedMaskOwnership()
         {
@@ -480,33 +797,35 @@ namespace HUD
         }
         void UpdateMaskOwnership(std::unordered_set<int>& refresh)
         {
-            // Process the final hierarchy once, before applying masks. Unity may
-            // report the same reparent through both parent and canvas notifications.
             std::unordered_set<int> changedMasks;
             changedMasks.swap(maskOwnership.pending);
+            const bool hasScoped=!scopedLayoutNativeRoots.empty();
             for(int id:changedMasks)
             {
                 auto it=maskOwnership.masks.find(id);
                 if(it==maskOwnership.masks.end())continue;
                 auto& mask=it->second;
-                if(api.resolve(id,nullptr)!=mask.token){ForgetMask(id,mask.token);continue;}
-                auto* object=api.owner(mask.token,nullptr);
-                auto* t=object?api.transform(object,nullptr):nullptr;
+                if(Resolve(id)!=mask.token){ForgetMask(id,mask.token);continue;}
+                void* nativeT=NativeTransformFromManaged(mask.token,false);
                 std::vector<void*> ancestors;
-                bool underAppliedRoot=false;
-                for(unsigned depth=0;t && depth<48;++depth,t=api.parent(t,nullptr))
+                bool underAppliedRoot=false,onHud=false;
+                for(void* t=nativeT;t && ancestors.size()<48;t=NativeParent(t))
                 {
+                    if(t==mainNativeTransform){onHud=true;break;}
+                    if(t==pagesNativeTransform || t==canvasNativeTransform)break;
                     ancestors.push_back(t);
                     if(!underAppliedRoot)
                     {
-                        auto r=records.find(Id(t));
-                        underAppliedRoot=r!=records.end() && r->second.token==t && r->second.layoutRoot && r->second.layout.changed;
+                        auto r=records.find(NativeId(t));
+                        underAppliedRoot=r!=records.end() && NativePtr(r->second.token)==t && r->second.layoutRoot && r->second.layout.changed;
                     }
+                    if(hasScoped && scopedLayoutNativeRoots.count(t)){onHud=true;break;}
                 }
+                if(!onHud){ForgetMask(id,mask.token);continue;}
                 if(ancestors!=mask.ancestors)
                 {
                     UnlinkMask(id,mask);
-                    for(auto* ancestor:ancestors)maskOwnership.below[ancestor].insert(id);
+                    for(auto* ancestor:ancestors){maskOwnership.below[ancestor].insert(id);maskBelowBloom.Insert(ancestor);}
                     mask.ancestors=std::move(ancestors);
                 }
                 if(underAppliedRoot)refresh.insert(id);
@@ -528,8 +847,10 @@ namespace HUD
                     if(!id || refreshed.count(id))continue;
                     Guard([&]{
                         auto* mask=Resolve(id);auto* object=Resolve(r.object);
-                        if(!mask || mask!=(rectangular?r.rectMaskToken:r.smoothMaskToken) || !object || api.owner(mask,nullptr)!=object ||
-                            api.transform(object,nullptr)!=Resolve(r.transform) || !Active(r.transform))return;
+                        if(!mask || mask!=(rectangular?r.rectMaskToken:r.smoothMaskToken) || !object)return;
+                        void* nativeMask=NativePtr(mask);void* nativeGO=NativePtr(object);
+                        if(!nativeMask || !nativeGO || NativeOwner(nativeMask)!=nativeGO ||
+                            NativeId(NativeTransformOf(nativeGO))!=r.transform || !NativeIsActive(nativeGO))return;
                         refreshed.insert(id);
                         if(rectangular)api.rectClip(mask,nullptr);
                         else {api.maskDirty(mask,nullptr);api.maskRebuild(mask,nullptr);}
@@ -542,7 +863,8 @@ namespace HUD
             {
                 const auto it=records.find(id);
                 if(it==records.end() || !it->second.layoutRoot || Resolve(id)!=it->second.token)continue;
-                const auto group=maskOwnership.below.find(it->second.token);
+                void* nativeRoot=NativePtr(it->second.token);
+                const auto group=maskOwnership.below.find(nativeRoot);
                 if(group!=maskOwnership.below.end())owned.insert(group->second.begin(),group->second.end());
             }
             for(int id:owned)
@@ -550,48 +872,41 @@ namespace HUD
                 auto it=maskOwnership.masks.find(id);
                 if(it==maskOwnership.masks.end() || !refreshed.insert(id).second)continue;
                 auto* mask=it->second.token;
-                if(api.resolve(id,nullptr)!=mask){ForgetMask(id,mask);continue;}
-                if(it->second.rectangular)
-                {
-                    api.rectClip(mask,nullptr);
-                }
-                else
-                {
-                    api.maskDirty(mask,nullptr);api.maskRebuild(mask,nullptr);
-                }
+                if(Resolve(id)!=mask){ForgetMask(id,mask);continue;}
+                if(it->second.rectangular)api.rectClip(mask,nullptr);
+                else {api.maskDirty(mask,nullptr);api.maskRebuild(mask,nullptr);}
             }
             changedLayouts.clear();
         }
+        void RestoreLayout(Record& record)
+        {
+            if(!record.layout.changed)return;
+            auto* transform=Resolve(record.transform);
+            if(!transform || transform!=record.token)return;
+            void* nativeT=NativePtr(transform);
+            if(!nativeT || NativeId(nativeT)!=record.transform)return;
+            V3 scale{};api.scale(transform,&scale,nullptr);
+            if(Same(scale,record.layout.appliedScale))api.setScale(transform,&record.layout.scale,nullptr);
+            V2 position{};V3 local{};
+            if(record.rect)api.position(transform,&position,nullptr);else {api.local(transform,&local,nullptr);position={local.x,local.y};}
+            if(Near(position.x,record.layout.appliedPosition.x))position.x=record.layout.position.x;
+            if(Near(position.y,record.layout.appliedPosition.y))position.y=record.layout.position.y;
+            if(record.rect)api.setPosition(transform,&position,nullptr);
+            else {local.x=position.x;local.y=position.y;api.setLocal(transform,&local,nullptr);}
+            changedLayouts.insert(record.transform);
+            record.layout={};
+        }
         void Restore(Record& record)
         {
-            if(!record.alphaChanged && !record.rendererChanged && !record.layout.changed)return;
-            auto* component=Resolve(record.id);auto* object=Resolve(record.object);auto* transform=Resolve(record.transform);
-            // A pooled visual may have left its old UI branch. Release only our
-            // saved property on the exact same typed component, never a new ID owner.
-            if(!component || component!=record.token || !object || !transform || api.owner(component,nullptr)!=object ||
-                api.transform(object,nullptr)!=transform ||
-                (!record.renderer && Resolve(record.graphic)!=record.graphicToken))return;
-            if(record.alphaChanged)
-            {Color color{};api.color(component,&color,nullptr);if(Near(color.a,0,.00001f))api.setAlpha(component,record.alpha,nullptr);record.alphaChanged=false;}
-            if(record.rendererChanged)
-            {if(!api.rendererEnabled(component,nullptr))api.setRendererEnabled(component,record.enabled,nullptr);record.rendererChanged=false;}
-            if(record.layout.changed && transform)
-            {
-                V3 scale{};api.scale(transform,&scale,nullptr);
-                if(Same(scale,record.layout.appliedScale))api.setScale(transform,&record.layout.scale,nullptr);
-                V2 position{};V3 local{};
-                if(record.rect)api.position(transform,&position,nullptr);else {api.local(transform,&local,nullptr);position={local.x,local.y};}
-                if(Near(position.x,record.layout.appliedPosition.x))position.x=record.layout.position.x;
-                if(Near(position.y,record.layout.appliedPosition.y))position.y=record.layout.position.y;
-                if(record.rect)api.setPosition(transform,&position,nullptr);
-                else {local.x=position.x;local.y=position.y;api.setLocal(transform,&local,nullptr);}
-                changedLayouts.insert(record.transform);
-                record.layout={};
-            }
+            UnhideById(record.id,true);
+            if(record.layout.changed)RestoreLayout(record);
         }
-        void RestoreAll(){hiddenDrawings.clear();for(auto& pair:records)Guard([&]{Restore(pair.second);});RefreshMasks();}
-        void RestoreLayout(Record& record)
-        {auto layoutOnly=record;layoutOnly.alphaChanged=layoutOnly.rendererChanged=false;Restore(layoutOnly);record.layout=layoutOnly.layout;}
+        void RestoreAll()
+        {
+            RestoreAllHidden();
+            for(auto& pair:records)if(pair.second.layout.changed)Guard([&]{RestoreLayout(pair.second);});
+            RefreshMasks();
+        }
         bool Demand()
         {
             if(!settings)return false;
@@ -645,9 +960,14 @@ namespace HUD
             (record.scaleRoot && settings->scale!=1) || (record.match.topRight && settings->alignRightButtons));}
         void ResetCache()
         {
-            externalHudRoots.clear();directHudRoots.clear();activeHudRoots.clear();combat={};
+            externalHudNativeRoots.clear();directHudNativeRoots.clear();scopedLayoutNativeRoots.clear();
+            activeHudNativeRoots.clear();visibilityNativeRoots.clear();
+            hasSourceRegions=false;allBindingsLoaded=false;
+            visRootBloom.Clear();maskBelowBloom.Clear();nonVisParentCache.Clear();nonHudParentCache.Clear();
+            hiddenEffectsScanned.clear();
+            pendingReparents.clear();releasedHiddenIds.clear();
             RestoreAll();maskOwnership={};layoutIds.clear();layoutPaths.clear();maskRecords.clear();records.clear();nodes.clear();covered.clear();attempted.clear();unitBindings.clear();
-            hiddenDrawings.clear();partialRegions.clear();nextNodeSweep=nextRecordSweep=512;
+            partialRegions.clear();nextNodeSweep=nextRecordSweep=512;
             maintainedLayouts.clear();
             pendingStructuralNodes.clear();queuedStructuralNodes.clear();
             regions.clear();boundFields.clear();visibilityDirty.clear();layoutDirty.clear();added.clear();ClearFrame();
@@ -656,24 +976,25 @@ namespace HUD
         {
             if(!captured && rootId && Resolve(rootId)==rootToken && Resolve(pageId)==pageToken)return true;
             auto* page=captured?Resolve(captured):nullptr;
-            auto* root=page?api.owner(page,nullptr):Find(UI::MainPagePath);
-            if(root && (Name(root)!="InLevelMainPage" || !(page=Component(root,"MonoInLevelMainPage"))))return false;
-            const int id=Id(root);
+            void* nativeRoot=page?NativeOwner(NativePtr(page)):NativePtr(Find(UI::MainPagePath));
+            auto* root=nativeRoot?Resolve(NativeId(nativeRoot)):nullptr;
+            if(root && (NativeNameView(nativeRoot)!="InLevelMainPage" || !(page=Component(root,"MonoInLevelMainPage"))))return false;
+            const int id=NativeId(nativeRoot);
             if(root!=rootToken || id!=rootId || page!=pageToken)
             {
                 ResetCache();rootId=id;rootToken=root;pageToken=page;
-                mainTransform=root?api.transform(root,nullptr):nullptr;
-                pagesTransform=mainTransform?api.parent(mainTransform,nullptr):nullptr;
-                canvasTransformToken=pagesTransform?api.parent(pagesTransform,nullptr):nullptr;
-                rootTransformId=Id(mainTransform);pageId=Id(page);replaced=true;
+                mainNativeTransform=NativeTransformOf(nativeRoot);
+                pagesNativeTransform=NativeParent(mainNativeTransform);
+                canvasNativeTransform=NativeParent(pagesNativeTransform);
+                rootTransformId=NativeId(mainNativeTransform);
+                mainTransform=Resolve(rootTransformId);
+                pageId=Id(page);replaced=true;
             }
-            return rootId && rootTransformId && pageId;
+            return rootId && rootTransformId && pageId && mainNativeTransform;
         }
         bool KnownRegionSource(int id,void* token,UI::Preset preset)
         {
             const auto matches=[&](const Region& r){return r.source==id && r.sourceToken==token && r.preset==preset;};
-            // Tick can report the same trace every frame. Recheck its actual
-            // registry entry directly, including after compaction or page replacement.
             static thread_local std::array<size_t,64> slots{};
             auto& index=slots[static_cast<unsigned>(id)%slots.size()];
             if(index<regions.size() && matches(regions[index]))return true;
@@ -719,23 +1040,24 @@ namespace HUD
             if(!component || !type)return false;
             const int source=Id(component);
             if(KnownRegionSource(source,component,preset))return true;
-            auto* object=component?api.owner(component,nullptr):nullptr;
+            void* nativeGO=NativeOwner(NativePtr(component));
+            auto* object=Resolve(NativeId(nativeGO));
             if(!object || Component(object,type)!=component)return false;
-            auto* transform=api.transform(object,nullptr);if(!transform)return false;
+            void* nativeT=NativeTransformOf(nativeGO);if(!nativeT)return false;
             Region region;region.preset=preset;region.edges=Edges(preset);region.source=source;region.sourceToken=component;
-            region.path=Path(transform,Resolve(rootTransformId));
+            region.path=NativePath(nativeT,mainNativeTransform);
             if(region.path.empty())
             {
                 // Some HUD hints are mounted on another page. Only this exact
                 // typed component under the UI canvas may become an extra scope.
-                auto* canvasTransform=CanvasTransform();
-                if(!canvasTransform || transform==mainTransform || transform==pagesTransform ||
-                    api.parent(transform,nullptr)==pagesTransform)return false;
-                const auto canvasPath=Path(transform,canvasTransform);
+                void* canvasNative=CanvasNativeTransform();
+                if(!canvasNative || nativeT==mainNativeTransform || nativeT==pagesNativeTransform ||
+                    NativeParent(nativeT)==pagesNativeTransform)return false;
+                const auto canvasPath=NativePath(nativeT,canvasNative);
                 if(canvasPath.empty() || (preset==UI::QuestTracking &&
                     ("/"+canvasPath+"/").find("/InLevelMapPage/")!=std::string::npos))return false;
-                region.object=Id(object);region.transform=Id(transform);region.token=object;
-                region.canvasTransform=Id(canvasTransform);
+                region.object=NativeId(nativeGO);region.transform=NativeId(nativeT);region.token=object;
+                region.canvasTransform=NativeId(canvasNative);
                 region.path=std::string("GrpMainPage/@")+type+"/"+std::to_string(region.object);
                 // This component selects hints on a shared host. Its transform
                 // does not describe the geometry of a single HUD widget.
@@ -751,8 +1073,17 @@ namespace HUD
             {
                 if(regions.size()>=256)return false;
                 regions.push_back(std::move(region));
-                if(DirectLayoutOnly(regions.back()))directHudRoots.insert(transform);
-                else if(regions.back().transform && RegionNeeded(regions.back()))externalHudRoots.insert(transform);
+                hasSourceRegions=true;
+                if(DirectLayoutOnly(regions.back()))directHudNativeRoots.insert(nativeT);
+                else if(regions.back().transform && RegionNeeded(regions.back())){externalHudNativeRoots.insert(nativeT);nonHudParentCache.Clear();}
+                if(regions.back().transform && !regions.back().visibilityOnly)
+                {
+                    if(scopedLayoutNativeRoots.insert(nativeT).second && maskOwnership.seeded)
+                    {
+                        SeedMaskRegistry(api.canvasRegistry(nullptr),0x28,false);
+                        SeedMaskRegistry(api.clipRegistry(nullptr),0x10,true);
+                    }
+                }
                 ReclassifyCachedRegions(&regions.back().path);
                 if(!partialRegions.empty() && RegionNeeded(regions.back()))InvalidateCoverage(regions.back().path);
             }
@@ -763,24 +1094,33 @@ namespace HUD
             const auto& binding=Bindings()[index];
             if(!binding.type && index<boundFields.size() && boundFields[index])return nullptr;
             if(!all && settings->hiddenPaths.empty() && !RegionNeeded({"",binding.preset,Edges(binding.preset)}))return nullptr;
-            return *reinterpret_cast<void**>(static_cast<unsigned char*>(page)+binding.offset);
+            return ReadField<void*>(page,binding.offset);
         }
         void LoadRegions(bool all=false)
         {
             if(regions.empty())regions=FixedRegions();
             if(boundFields.empty())boundFields.resize(Bindings().size());
-            auto* rootTransform=Resolve(rootTransformId);auto* page=Resolve(pageId);bool changed=false;
+            auto* page=Resolve(pageId);bool changed=false,missing=false;
             if(page)for(size_t i=0;i<Bindings().size();++i)
             {
                 const auto& binding=Bindings()[i];
                 auto* value=BindingValue(page,i,all);
-                if(!value)continue;
-                if(binding.type){boundFields[i]=RegisterTypedRegion(value,binding.preset,binding.type);continue;}
-                auto* object=value && !binding.gameObject?api.owner(value,nullptr):value;if(!object)continue;
-                auto* transform=api.transform(object,nullptr);
-                const auto base=Path(transform,rootTransform);if(base.empty() || Forbidden(base))continue;
-                if(binding.child){transform=Relative(transform,binding.child);if(!transform)continue;}
-                const auto path=Path(transform,rootTransform);if(!ValidRegion(path,binding.preset))continue;
+                if(!value)
+                {
+                    if((all || !settings->hiddenPaths.empty() || RegionNeeded({"",binding.preset,Edges(binding.preset)})) &&
+                        (binding.type || !boundFields[i]))missing=true;
+                    continue;
+                }
+                if(binding.type){boundFields[i]=RegisterTypedRegion(value,binding.preset,binding.type);if(!boundFields[i])missing=true;continue;}
+                void* nativeT=NativeTransformFromManaged(value,binding.gameObject);
+                if(!nativeT){missing=true;continue;}
+                const auto base=NativePath(nativeT,mainNativeTransform);if(base.empty() || Forbidden(base)){missing=true;continue;}
+                if(binding.child)
+                {
+                    auto* rel=Relative(Resolve(NativeId(nativeT)),binding.child);
+                    nativeT=NativePtr(rel);if(!nativeT){missing=true;continue;}
+                }
+                const auto path=NativePath(nativeT,mainNativeTransform);if(!ValidRegion(path,binding.preset)){missing=true;continue;}
                 boundFields[i]=true;
                 if(std::none_of(regions.begin(),regions.end(),[&](const Region& r){return r.path==path && r.preset==binding.preset;}))
                 {
@@ -788,6 +1128,7 @@ namespace HUD
                     if(!partialRegions.empty() && RegionNeeded(regions.back()))InvalidateCoverage(path);
                 }
             }
+            if(page)allBindingsLoaded=!missing;
             if(changed)ReclassifyCachedRegions();
         }
         bool Covered(const std::string& path)
@@ -799,44 +1140,47 @@ namespace HUD
             if(lastSweep==frameGeneration || (nodes.size()<nextNodeSweep && records.size()<nextRecordSweep))return;
             lastSweep=frameGeneration;PruneDrawingCache();PruneLayoutCache();
         }
-        void DiscoverDrawings(Node& cached,void* object,void* transform,int anchorId,int anchorTransformId,
+        void DiscoverDrawings(Node& cached,void* object,void* nativeTransform,int anchorId,int anchorTransformId,
             const std::string& scopePath,void* knownGraphic,std::optional<DrawingMasks>& masks,void* reportedRenderer=nullptr)
         {
             const int transformId=cached.transform;
             void* canvas=nullptr;auto* graphic=GraphicOf(object,&canvas,knownGraphic);
             cached.graphic=Id(graphic);cached.graphicToken=graphic;cached.canvasToken=canvas;
             const bool rect=HasRect(object);
-            if(!masks)masks=FindDrawingMasks(object,transform,rect,canvas!=nullptr);
-            auto* smoothMask=masks->smooth;
-            auto* rectMask=masks->rectangular;
+            // When MaskOwnership is active, Unity registries and hooks track all live masks.
+            void* smoothMask=nullptr;void* rectMask=nullptr;
+            if(!maskOwnership.seeded)
+            {
+                if(!masks)masks=FindDrawingMasks(object,nativeTransform,rect,canvas!=nullptr);
+                smoothMask=masks->smooth;rectMask=masks->rectangular;
+            }
             cached.smoothMaskToken=smoothMask;cached.rectMaskToken=rectMask;
             const bool expected=ExpectedGraphic(object,graphic);
             struct Drawing {void* component;const char* kind;bool renderer=false,layoutOnly=false;};
             std::vector<Drawing> drawings;
             if(expected && canvas)drawings.push_back({canvas,"CanvasRenderer"});
-            // Every approved HUD region owns its descendant drawing
-            // components. Renderer covers particles, meshes, trails and
-            // lines without region-specific names or MonoUIEffect checks.
             if(reportedRenderer)drawings.push_back({reportedRenderer,"Renderer",true});
             else if(auto* renderer=Component(object,"Renderer"))
             {
                 drawings.push_back({renderer,"Renderer",true});
                 // Preserve multiple drawing components on the same object.
-                for(const char* type:{"ParticleSystemRenderer","MeshRenderer","SkinnedMeshRenderer","TrailRenderer","LineRenderer","SpriteRenderer","BillboardRenderer","GPUParticleSystemRenderer"})if(auto* extra=Component(object,type))
-                    if(std::none_of(drawings.begin(),drawings.end(),[&](const Drawing& d){return d.component==extra;}))
-                        drawings.push_back({extra,type,true});
+                for(const char* type:{"ParticleSystemRenderer","MeshRenderer","SkinnedMeshRenderer","TrailRenderer","LineRenderer","SpriteRenderer","BillboardRenderer","GPUParticleSystemRenderer"})
+                    if(auto* extra=Component(object,type))
+                        if(std::none_of(drawings.begin(),drawings.end(),[&](const Drawing& d){return d.component==extra;}))
+                            drawings.push_back({extra,type,true});
             }
             else if(auto* particles=Component(object,"ParticleSystemRenderer"))
                 drawings.push_back({particles,"ParticleSystemRenderer",true});
             cached.hasRenderer=std::any_of(drawings.begin(),drawings.end(),[](const Drawing& d){return d.renderer;});
-            // Non-drawing masks are cached for parameter refresh only.
+            // Non-drawing masks are cached only when registry tracking is inactive.
             if(drawings.empty() && smoothMask)drawings.push_back({smoothMask,"SmoothMask",false,true});
             if(drawings.empty() && rectMask)drawings.push_back({rectMask,"RectMask2D",false,true});
             bool newMask=false;
             for(const auto& drawing:drawings)
             {
                 auto* component=drawing.component;
-                const int id=Id(component);auto old=records.find(id);
+                const int id=Id(component);if(!id)continue;
+                auto old=records.find(id);
                 if(old==records.end() && records.size()>=RecordLimit)
                 {
                     ReclaimOnGrowth();
@@ -857,6 +1201,7 @@ namespace HUD
                 {
                     auto& r=old->second;
                     if(r.match.presets!=cached.match.presets){r.match=cached.match;added.insert(id);}
+                    else if(!r.layoutOnly && HiddenNow(r) && !hiddenNativeById.count(id))added.insert(id);
                     if(r.smoothMaskToken!=smoothMask || r.rectMaskToken!=rectMask)
                     {
                         SetRecordMasks(r,smoothMask,rectMask);
@@ -866,7 +1211,6 @@ namespace HUD
             }
             if(newMask)
             {
-                // A dynamic fill can appear after its layout root was moved.
                 const auto layoutApplied=[](int id){
                     const auto layout=records.find(id);
                     return layout!=records.end() && layout->second.layoutRoot && layout->second.layout.changed &&
@@ -883,25 +1227,29 @@ namespace HUD
                 cached.path.find('/',teamContent.size()+1)==std::string::npos && records.size()<RecordLimit &&
                 !records.count(transformId) && rect)
             {
-                Record r;r.id=transformId;r.object=cached.object;r.objectToken=object;r.transform=transformId;r.token=transform;
-                r.anchor=rootId;r.anchorTransform=rootTransformId;r.path=cached.path;r.kind="HUDLayout";
-                r.match=cached.match;r.match.unit=cached.path;r.chain=cached.chain;r.layoutOnly=r.layoutRoot=r.marginRoot=r.rect=r.rectKnown=true;
-                records.emplace(transformId,std::move(r));added.insert(transformId);layoutIds.push_back(transformId);layoutPaths.emplace(cached.path,transformId);
+                auto* managedT=Resolve(transformId);
+                if(managedT)
+                {
+                    Record r;r.id=transformId;r.object=cached.object;r.objectToken=object;r.transform=transformId;r.token=managedT;
+                    r.anchor=rootId;r.anchorTransform=rootTransformId;r.path=cached.path;r.kind="HUDLayout";
+                    r.match=cached.match;r.match.unit=cached.path;r.chain=cached.chain;r.layoutOnly=r.layoutRoot=r.marginRoot=r.rect=r.rectKnown=true;
+                    r.registryMasks=maskOwnership.seeded;
+                    records.emplace(transformId,std::move(r));added.insert(transformId);layoutIds.push_back(transformId);layoutPaths.emplace(cached.path,transformId);
+                }
             }
         }
-        // A play notification can arrive without a mount, even after a nested child or
-        // component was replaced. Reuse classifications, but check live drawing identities.
-        bool SamePlaybackDrawings(const Node& node,void* object,void* transform,void* knownGraphic,
+        bool SamePlaybackDrawings(const Node& node,void* object,void* nativeTransform,void* knownGraphic,
             std::optional<DrawingMasks>& masks)
         {
             if(node.hasRenderer || Component(object,"Renderer") || Component(object,"ParticleSystemRenderer"))return false;
             void* canvas=nullptr;auto* graphic=GraphicOf(object,&canvas,knownGraphic);
             if(graphic!=node.graphicToken || (graphic && canvas!=node.canvasToken))return false;
-            masks=FindDrawingMasks(object,transform,HasRect(object),canvas!=nullptr);
+            if(maskOwnership.seeded)return true;
+            masks=FindDrawingMasks(object,nativeTransform,HasRect(object),canvas!=nullptr);
             return masks->smooth==node.smoothMaskToken && masks->rectangular==node.rectMaskToken;
         }
         // The caller can only reuse a complete scan of a concrete transform.
-        int DiscoverRegion(const Region& region,bool refresh=false,bool descendants=true,void* knownTransform=nullptr,
+        int DiscoverRegion(const Region& region,bool refresh=false,bool descendants=true,void* knownNativeTransform=nullptr,
             bool playback=false,bool structuralProbe=false,int reportedGraphic=0,void* reportedRenderer=nullptr)
         {
             const Region* scope=nullptr;
@@ -909,68 +1257,77 @@ namespace HUD
             const int anchorId=scope?scope->object:rootId,anchorTransformId=scope?scope->transform:rootTransformId;
             const std::string scopePath=scope?scope->path:std::string{};
             if(scope && Resolve(scope->object)!=scope->token)return 0;
-            auto* anchorTransform=Resolve(anchorTransformId);
+            void* anchorNative=scope?NativePtr(Resolve(scope->transform)):mainNativeTransform;
+            if(!anchorNative)return 0;
             const auto relative=scope?(region.path==scopePath?std::string{}:region.path.substr(scopePath.size()+1)):region.path;
-            auto* transform=knownTransform?knownTransform:(relative.empty()?anchorTransform:Relative(anchorTransform,relative));
+            void* startNative=knownNativeTransform;
+            if(!startNative)
+            {
+                if(relative.empty())startNative=anchorNative;
+                else startNative=NativePtr(Relative(Resolve(anchorTransformId),relative));
+            }
             if(!refresh)attempted.insert(region.path);
-            if(!transform)return 0;
-            struct Item{void* transform;std::string path;unsigned depth;};
-            std::vector<Item> work{{transform,region.path,0}};std::unordered_set<int> visited;
+            if(!startNative)return 0;
+            struct Item{void* nativeTransform;std::string path;unsigned depth;};
+            std::vector<Item> work{{startNative,region.path,0}};std::unordered_set<int> visited;
             bool complete=true,allDescendants=true;
             while(!work.empty() && visited.size()<NodeLimit)
             {
-                auto item=std::move(work.back());work.pop_back();const int transformId=Id(item.transform);
+                auto item=std::move(work.back());work.pop_back();
+                const int transformId=NativeId(item.nativeTransform);
                 if(!transformId || !visited.insert(transformId).second || (!refresh && Covered(item.path)))
                 {allDescendants=false;continue;}
-                auto* object=api.owner(item.transform,nullptr);if(!object){allDescendants=false;continue;}
-                const int objectId=Id(object);
+                void* nativeGO=NativeOwner(item.nativeTransform);if(!nativeGO){allDescendants=false;continue;}
+                const int objectId=NativeId(nativeGO);
+                auto* object=Resolve(objectId);if(!object){allDescendants=false;continue;}
                 if(!nodes.count(transformId))
                 {
                     ReclaimOnGrowth();
                     if(nodes.size()>=NodeLimit){complete=false;continue;}
                 }
                 auto previous=nodes.find(transformId);
-                const bool knownObject=previous!=nodes.end() && previous->second.transformToken==item.transform && previous->second.object==objectId;
+                const bool knownObject=previous!=nodes.end() && previous->second.nativeTransform==item.nativeTransform && previous->second.object==objectId;
                 auto* graphic=item.depth==0?Resolve(reportedGraphic):nullptr;
                 if(!graphic && knownObject)
                 {
                     auto* cachedGraphic=Resolve(previous->second.graphic);
                     if(cachedGraphic==previous->second.graphicToken)graphic=cachedGraphic;
                 }
-                // An enable event or a live cached Graphic can supply the
-                // component directly. Unity permits only one per GameObject.
-                if(graphic && api.owner(graphic,nullptr)!=object)graphic=nullptr;
+                if(graphic && NativeOwner(NativePtr(graphic))!=nativeGO)graphic=nullptr;
                 const bool hadDrawings=previous!=nodes.end() && !previous->second.minimalDrawingCache;
                 const bool sameNode=playback && knownObject &&
                     previous->second.path==item.path && !previous->second.chain.empty() &&
                     previous->second.chain.back().second==anchorTransformId &&
-                    std::all_of(previous->second.chain.begin(),previous->second.chain.end(),
-                        [](const auto& edge){return Parent(edge.first)==edge.second;});
+                    NativeChainIntact(item.nativeTransform,previous->second.chain);
                 Node fresh;
                 Node& node=sameNode?previous->second:fresh;
                 bool reuse=sameNode;
                 if(!sameNode)
                 {
-                    node.transform=transformId;node.transformToken=item.transform;node.object=objectId;node.path=item.path;
+                    node.transform=transformId;node.nativeTransform=item.nativeTransform;node.object=objectId;node.path=item.path;
                     if(structuralProbe && graphic)
                     {
                         node.graphic=Id(graphic);
                         node.graphicToken=graphic;
                     }
                     node.match=Classify(item.path,regions);
-                    int current=transformId;
-                    for(unsigned depth=0;current && current!=anchorTransformId && depth<48;++depth)
-                    {const int parent=Parent(current);node.chain.push_back({current,parent});current=parent;}
-                    if(current!=anchorTransformId){allDescendants=false;continue;}
+                    void* cur=item.nativeTransform;
+                    for(unsigned depth=0;cur && cur!=anchorNative && depth<48;++depth)
+                    {
+                        void* parent=NativeParent(cur);
+                        node.chain.push_back({NativeId(cur),NativeId(parent)});
+                        cur=parent;
+                    }
+                    if(cur!=anchorNative){allDescendants=false;continue;}
                 }
                 if((effectiveMask&KeyHintsMask) && (node.match.presets&KeyHintAreas))
                 {
                     const auto area=(node.match.presets&(uint32_t{1}<<UI::Team))?TeamHudPath:SkillHudPath;
-                    const auto hint=FindKeyHint(transformId,item.path,area);
+                    const auto hint=FindKeyHint(transformId,item.nativeTransform,item.path,area);
                     reuse=reuse && hint.isHint==node.keyHint.isHint;
                     node.keyHint=hint;
-                    if(hint.isHint && !combat.hints.empty())combat.hintMembers[item.transform]=transformId;
-                    else combat.hintMembers.erase(item.transform);
+                    if(hint.isHint && visibilityNativeRoots.insert(item.nativeTransform).second)
+                    {visRootBloom.Insert(item.nativeTransform);nonVisParentCache.Clear();}
                     node.match.presets=(node.match.presets&~KeyHintsMask)|(hint.isHint?KeyHintsMask:0);
                 }
                 Node& cached=sameNode?node:(nodes[transformId]=std::move(fresh));
@@ -980,8 +1337,6 @@ namespace HUD
                 if(!(cached.match.presets&effectiveMask) && !CustomVisibilityOverlaps(cached.path))
                 {
                     minimalDrawingCache=(cached.match.presets&KeyHintAreas) && !LayoutDemand();
-                    // External quest layouts scale the typed root directly. Its children
-                    // inherit that scale even on the very first registration.
                     bool inherited=scope && !scope->visibilityOnly && scope->preset==UI::QuestTracking;
                     if(!inherited && refresh && !descendants && cached.match.unit!=cached.path &&
                         !hadDrawings && settings->scale!=1)
@@ -996,10 +1351,14 @@ namespace HUD
                     }
                     if(inherited && !hadDrawings && settings->scale!=1)
                     {
-                        const bool rect=HasRect(object);
-                        const bool drawing=rect && (graphic || Component(object,"CanvasRenderer"));
-                        masks=FindDrawingMasks(object,item.transform,rect,drawing);
-                        minimalDrawingCache=!masks->smooth && !masks->rectangular;
+                        if(maskOwnership.seeded)minimalDrawingCache=true;
+                        else
+                        {
+                            const bool rect=HasRect(object);
+                            const bool drawing=rect && (graphic || Component(object,"CanvasRenderer"));
+                            masks=FindDrawingMasks(object,item.nativeTransform,rect,drawing);
+                            minimalDrawingCache=!masks->smooth && !masks->rectangular;
+                        }
                     }
                 }
                 if(minimalDrawingCache)
@@ -1007,58 +1366,49 @@ namespace HUD
                     partialRegions.insert(cached.match.unit);
                     if(!reuse || !cached.minimalDrawingCache)
                     {
-                        // A non-hint needs no drawing lookup during the fallback walk.
-                        // A future Graphic enable will identify a new or replaced component.
                         if(!structuralProbe)
                         {
-                            cached.graphicToken=masks?graphic:GraphicOf(object,nullptr,graphic);
+                            cached.graphicToken=(masks || maskOwnership.seeded)?graphic:GraphicOf(object,nullptr,graphic);
                             cached.graphic=Id(cached.graphicToken);
                         }
-                        // A pooled object can lose its key marker while its drawing is still hidden.
                         if(hadDrawings)
-                            DiscoverDrawings(cached,object,item.transform,anchorId,anchorTransformId,scopePath,graphic,masks,reportedRenderer);
+                            DiscoverDrawings(cached,object,item.nativeTransform,anchorId,anchorTransformId,scopePath,graphic,masks,reportedRenderer);
                     }
                 }
-                else if(!reuse || cached.minimalDrawingCache || !SamePlaybackDrawings(cached,object,item.transform,graphic,masks))
-                    DiscoverDrawings(cached,object,item.transform,anchorId,anchorTransformId,scopePath,graphic,masks,reportedRenderer);
+                else if(!reuse || cached.minimalDrawingCache || !SamePlaybackDrawings(cached,object,item.nativeTransform,graphic,masks))
+                    DiscoverDrawings(cached,object,item.nativeTransform,anchorId,anchorTransformId,scopePath,graphic,masks,reportedRenderer);
                 cached.minimalDrawingCache=minimalDrawingCache;
                 cached.discoveredFrame=frameGeneration;
                 if(!descendants)continue;
-                const int count=api.count(item.transform,nullptr);
+                const int count=NativeChildCount(item.nativeTransform);
                 if(count==0)continue;
                 if(item.depth>=32 || count<0 || count>1024){allDescendants=false;continue;}
                 for(int i=0;i<count;++i)
                 {
-                    auto* child=api.child(item.transform,i,nullptr);const int id=Id(child);
+                    void* child=NativeChild(item.nativeTransform,i);
                     if(!child){allDescendants=false;continue;}
-                    resolved.Store(id,child);parents.Store(id,transformId);
-                    work.push_back({child,item.path+"/"+Name(child),item.depth+1});
+                    const auto childName=NativeTransformName(child);
+                    std::string childPath;
+                    childPath.reserve(item.path.size()+1+childName.size());
+                    childPath.append(item.path);childPath.push_back('/');childPath.append(childName.data(),childName.size());
+                    work.push_back({child,std::move(childPath),item.depth+1});
                 }
             }
             const bool finished=descendants && complete && work.empty() && records.size()<RecordLimit;
             if(!refresh && finished)covered.insert(region.path);
-            return finished && allDescendants?Id(transform):0;
-        }
-        bool BoundCombatPath(const std::string& path)
-        {
-            for(const auto& branch:combat.fallbacks)if(Within(path,branch.second.path))return false;
-            for(const auto& area:combat.areas)if(Within(path,area.second))return true;
-            return false;
+            return finished && allDescendants?NativeId(startNative):0;
         }
         void EnsureRegions(std::unordered_map<int,std::string>& scanned)
         {
             for(const auto& region:regions)
             {
                 if(!RegionNeeded(region) || Covered(region.path) || attempted.count(region.path))continue;
-                if((region.preset==UI::Team || region.preset==UI::SkillControls) &&
-                    BoundCombatPath(region.path) && !SubtreeHasVisibilityTarget(region.path))continue;
                 bool nested=false;
-                for(const auto& other:regions)if(other.path!=region.path && RegionNeeded(other) && Within(region.path,other.path)){nested=true;break;}
+                for(const auto& other:regions)if(other.path!=region.path && RegionNeeded(other) && Within(region.path,other.path) && !attempted.count(other.path)){nested=true;break;}
                 if(!nested)if(const int transform=DiscoverRegion(region))scanned.emplace(transform,region.path);
             }
         }
         // Trace owners can initialize before the main page, or outlive its replacement.
-        // Keep weak instance identities until a page can adopt them.
         struct CreatedTrace {int id;void* token;const char* type;};
         std::vector<CreatedTrace> createdTraces;
         void RememberCreatedTraces(const std::vector<VisualEvent>& events)
@@ -1086,19 +1436,19 @@ namespace HUD
         }
         void PruneDrawingCache()
         {
-            activeHudRoots.clear();
+            activeHudNativeRoots.clear();
             for(auto it=records.begin();it!=records.end();)
                 if(Resolve(it->first)!=it->second.token)
-                {hiddenDrawings.erase(it->first);maskRecords.erase(it->first);it=records.erase(it);}else ++it;
+                {UnhideById(it->first,false);maskRecords.erase(it->first);it=records.erase(it);}else ++it;
             for(auto it=nodes.begin();it!=nodes.end();)
-                if(Resolve(it->first)!=it->second.transformToken)it=nodes.erase(it);else ++it;
-            const auto pruneWeak=[](auto& entries){
-                for(auto it=entries.begin();it!=entries.end();)
-                    if(Resolve(it->second)!=it->first)it=entries.erase(it);else ++it;
-            };
-            pruneWeak(combat.hintMembers);pruneWeak(combat.hintAncestors);pruneWeak(combat.hints);pruneWeak(combat.knownKeys);
+            {
+                auto* m=Resolve(it->first);
+                if(!m || NativePtr(m)!=it->second.nativeTransform)it=nodes.erase(it);else ++it;
+            }
             nextNodeSweep=std::min(NodeLimit,nodes.size()+512);
             nextRecordSweep=std::min(RecordLimit,records.size()+512);
+            RebuildHiddenBlooms();
+            hiddenEffectsScanned.clear();
         }
         void PruneLayoutCache()
         {
@@ -1116,13 +1466,44 @@ namespace HUD
         }
         void RefreshAdmissionRoots()
         {
-            activeHudRoots.clear();externalHudRoots.clear();directHudRoots.clear();
-            for(const auto& region:regions)if(region.transform)
-                if(auto* t=Resolve(region.transform))
+            activeHudNativeRoots.clear();externalHudNativeRoots.clear();directHudNativeRoots.clear();scopedLayoutNativeRoots.clear();
+            nonHudParentCache.Clear();
+            hasSourceRegions=false;
+            for(const auto& region:regions)
+            {
+                if(region.source || region.transform)hasSourceRegions=true;
+                if(!region.transform)continue;
+                if(void* nativeT=NativePtr(Resolve(region.transform)))
                 {
-                    if(DirectLayoutOnly(region))directHudRoots.insert(t);
-                    else if(RegionNeeded(region))externalHudRoots.insert(t);
+                    if(!region.visibilityOnly)scopedLayoutNativeRoots.insert(nativeT);
+                    if(DirectLayoutOnly(region))directHudNativeRoots.insert(nativeT);
+                    else if(RegionNeeded(region))externalHudNativeRoots.insert(nativeT);
                 }
+            }
+        }
+        void RefreshVisibilityRoots()
+        {
+            visibilityNativeRoots.clear();visRootBloom.Clear();nonVisParentCache.Clear();
+            if(!settings || restored)return;
+            auto addVisRoot=[](void* nativeT){if(nativeT){visibilityNativeRoots.insert(nativeT);visRootBloom.Insert(nativeT);}};
+            auto* rootManaged=Resolve(rootTransformId);
+            for(const auto& region:regions)
+            {
+                if(!(effectiveMask&(uint32_t{1}<<region.preset)))continue;
+                void* nativeT=region.transform?NativePtr(Resolve(region.transform)):NativePtr(Relative(rootManaged,region.path));
+                addVisRoot(nativeT);
+            }
+            const auto mainLen=std::char_traits<char>::length(UI::MainPagePath);
+            for(const auto& selected:settings->hiddenPaths)
+            {
+                if(selected==UI::MainPagePath)addVisRoot(mainNativeTransform);
+                else if(Within(selected,UI::MainPagePath))
+                    addVisRoot(NativePtr(Relative(rootManaged,selected.substr(mainLen+1))));
+            }
+            if(effectiveMask&KeyHintsMask)
+                for(const auto& [id,node]:nodes)
+                    if(node.keyHint.isHint && node.nativeTransform && NativePtr(Resolve(id))==node.nativeTransform)
+                        addVisRoot(node.nativeTransform);
         }
         bool ExpiredRegion(const Region& r)
         {return (r.source && Resolve(r.source)!=r.sourceToken) || (r.transform && Resolve(r.object)!=r.token);}
@@ -1141,45 +1522,42 @@ namespace HUD
             }
             return regions.size()!=oldRegions;
         }
-        void QueueStructuralNode(int id,void* transform,unsigned depth)
+        void QueueStructuralNode(int id,void* nativeTransform,unsigned depth)
         {
-            if(!id || !transform || pendingStructuralNodes.size()>=NodeLimit)return;
-            auto [it,inserted]=queuedStructuralNodes.try_emplace(id,transform);
-            if(!inserted && it->second==transform)return;
-            it->second=transform;
-            pendingStructuralNodes.push_back({id,transform,depth});
+            if(!id || !nativeTransform || pendingStructuralNodes.size()>=NodeLimit)return;
+            auto [it,inserted]=queuedStructuralNodes.try_emplace(id,nativeTransform);
+            if(!inserted && it->second==nativeTransform)return;
+            it->second=nativeTransform;
+            pendingStructuralNodes.push_back({id,nativeTransform,depth});
         }
         void DiscoverPendingStructure()
         {
             if(pendingStructuralNodes.empty())return;
-            const auto deadline=std::chrono::steady_clock::now()+std::chrono::microseconds(750);
-            for(unsigned i=0;i<4 && !pendingStructuralNodes.empty();++i)
+            const auto deadline=std::chrono::steady_clock::now()+std::chrono::microseconds(500);
+            for(unsigned i=0;i<16 && !pendingStructuralNodes.empty();++i)
             {
                 if(i && std::chrono::steady_clock::now()>=deadline)break;
                 const auto probe=pendingStructuralNodes.front();pendingStructuralNodes.pop_front();
                 const auto it=queuedStructuralNodes.find(probe.id);
-                if(it==queuedStructuralNodes.end() || it->second!=probe.token)continue;
+                if(it==queuedStructuralNodes.end() || it->second!=probe.nativeTransform)continue;
                 queuedStructuralNodes.erase(it);
-                auto* transform=Resolve(probe.id);
-                if(transform!=probe.token)continue;
-                // Check current ancestry: the object may have been pooled since enqueue.
-                const auto path=Path(transform,Resolve(rootTransformId));
+                auto* managed=Resolve(probe.id);
+                if(!managed || NativePtr(managed)!=probe.nativeTransform)continue;
+                const auto path=NativePath(probe.nativeTransform,mainNativeTransform);
                 if(Forbidden(path) || std::none_of(regions.begin(),regions.end(),[&](const Region& r){
                     return !r.transform && Within(path,r.path) && RegionNeeded(r);}))continue;
                 const auto current=nodes.find(probe.id);
-                if(current==nodes.end() || current->second.transformToken!=transform ||
+                if(current==nodes.end() || current->second.nativeTransform!=probe.nativeTransform ||
                     current->second.path!=path || current->second.discoveredFrame!=frameGeneration)
-                    DiscoverRegion({path,UI::AllMainUi},true,false,transform,false,true);
-                // A direct event may already have registered the node itself.
-                // Its pending descendants still need to be checked.
+                    DiscoverRegion({path,UI::AllMainUi},true,false,probe.nativeTransform,false,true);
                 auto cached=nodes.find(probe.id);
-                if(cached==nodes.end() || cached->second.transformToken!=transform)continue;
-                const int count=api.count(transform,nullptr);
+                if(cached==nodes.end() || cached->second.nativeTransform!=probe.nativeTransform)continue;
+                const int count=NativeChildCount(probe.nativeTransform);
                 if(probe.depth>=32 || count<0 || count>1024)continue;
                 for(int child=0;child<count;++child)
                 {
-                    auto* value=api.child(transform,child,nullptr);const int id=Id(value);
-                    QueueStructuralNode(id,value,probe.depth+1);
+                    void* value=NativeChild(probe.nativeTransform,child);
+                    QueueStructuralNode(NativeId(value),value,probe.depth+1);
                 }
             }
         }
@@ -1187,114 +1565,59 @@ namespace HUD
         {
             return config.scale!=1 || config.hiddenPresets[UI::QuestTracking] || config.hiddenPresets[UI::AllMainUi];
         }
-        enum class CombatRoute { None, HintOrFallback, Area };
-        CombatRoute CombatRouteAt(void* t)
-        {
-            if(combat.fallbacks.count(t) || ((effectiveMask&KeyHintsMask) && combat.hints.count(t)))
-                return CombatRoute::HintOrFallback;
-            return combat.areas.count(t)?CombatRoute::Area:CombatRoute::None;
-        }
-        void ForgetCombatRoute(void* target)
-        {
-            const auto found=combat.routes.find(target);
-            if(found==combat.routes.end())return;
-            for(auto* t:found->second.chain)
-            {
-                const auto group=combat.routedBelow.find(t);
-                if(group!=combat.routedBelow.end() && group->second.erase(target) && group->second.empty())
-                    combat.routedBelow.erase(group);
-            }
-            combat.routes.erase(found);
-        }
-        using VisualChain=std::array<void*,49>;
-        void RememberCombatRoute(const VisualChain& ancestors,size_t depth)
-        {
-            // Bound storage even if short-lived effect objects die without a disable notification.
-            if(combat.routes.size()>=NodeLimit)ForgetCombatRoute(combat.routes.begin()->first);
-            auto* target=ancestors.front();
-            CombatBindings::Route route{Id(target),{ancestors.begin(),ancestors.begin()+depth+1}};
-            for(auto* t:route.chain)combat.routedBelow[t].insert(target);
-            combat.routes.emplace(target,std::move(route));
-        }
-        using RouteSources=std::vector<std::pair<void*,int>>;
-        struct ReparentScope
-        {
-            inline static thread_local ReparentScope* active=nullptr;
-            ReparentScope* previous=active;
-            void* moved;
-            RouteSources& deferred;
-            ReparentScope(void* t,RouteSources& sources):moved(t),deferred(previous?previous->deferred:sources){active=this;}
-            ~ReparentScope(){active=previous;}
-            static bool Affects(void* target)
-            {
-                for(auto* scope=active;scope;scope=scope->previous)
-                {
-                    const auto group=combat.routedBelow.find(scope->moved);
-                    if(group!=combat.routedBelow.end() && group->second.count(target))return true;
-                }
-                return false;
-            }
-        };
-        RouteSources TakeCombatRoutes(void* moved)
-        {
-            RouteSources sources;
-            const auto group=combat.routedBelow.find(moved);
-            if(group==combat.routedBelow.end())return sources;
-            sources.reserve(group->second.size());
-            for(auto* t:group->second)sources.emplace_back(t,combat.routes.at(t).id);
-            for(const auto& source:sources)ForgetCombatRoute(source.first);
-            return sources;
-        }
-        void LearnCombatRoute(void* target)
-        {
-            VisualChain ancestors;
-            auto* t=target;
-            for(size_t depth=0;t && depth<ancestors.size();++depth,t=api.parent(t,nullptr))
-            {
-                ancestors[depth]=t;
-                if(CombatRouteAt(t)!=CombatRoute::None){RememberCombatRoute(ancestors,depth);break;}
-                if(t==mainTransform || t==pagesTransform || t==canvasTransformToken || externalHudRoots.count(t))break;
-            }
-        }
-        void RebindCombatRoutes(const RouteSources& sources)
-        {
-            for(const auto& [target,id]:sources)
-            {
-                if(api.resolve(id,nullptr)!=target)continue;
-                ForgetCombatRoute(target);
-                LearnCombatRoute(target);
-            }
-        }
-        bool InheritsBoundLayout(const std::string& path,int transform)
+        bool InheritsBoundLayout(const std::string& path,void* nativeTransform,int transformId,void* graphicComponent)
         {
             if(!maskOwnership.seeded || settings->scale==1 || SubtreeHasVisibilityTarget(path))return false;
             const auto match=Classify(path,regions);
-            if(match.unit==path || ((effectiveMask&KeyHintsMask) && (match.presets&KeyHintAreas)))return false;
+            if(match.unit==path)return false;
             const auto layout=layoutPaths.find(match.unit);
             if(layout==layoutPaths.end())return false;
-            const auto& owner=records.at(layout->second);
-            if(!owner.applyScale || Resolve(owner.transform)!=owner.token)return false;
-            // Different live instances can have identical paths.
-            for(int parent=Parent(transform);parent && parent!=rootTransformId;parent=Parent(parent))
-                if(parent==owner.transform)
+            const auto ownerIt=records.find(layout->second);
+            if(ownerIt==records.end() || !ownerIt->second.applyScale || Resolve(ownerIt->second.transform)!=ownerIt->second.token)return false;
+            void* ownerNative=NativePtr(ownerIt->second.token);
+            if(!ownerNative)return false;
+            bool underOwner=false;
+            for(void* p=NativeParent(nativeTransform);p && p!=mainNativeTransform;p=NativeParent(p))
+                if(p==ownerNative){underOwner=true;break;}
+            if(!underOwner)return false;
+            KeyHintState hint{};
+            if((effectiveMask&KeyHintsMask) && (match.presets&KeyHintAreas))
+            {
+                const auto area=(match.presets&(uint32_t{1}<<UI::Team))?TeamHudPath:SkillHudPath;
+                hint=FindKeyHint(transformId,nativeTransform,path,area);
+                if(hint.isHint)return false;
+            }
+            // Cache a lightweight node so repeat enables on this graphic skip immediately.
+            if(nodes.size()<NodeLimit)
+            {
+                Node n;
+                n.transform=transformId;n.nativeTransform=nativeTransform;
+                n.object=NativeId(NativeOwner(nativeTransform));
+                n.graphic=Id(graphicComponent);n.graphicToken=graphicComponent;
+                n.minimalDrawingCache=true;n.path=path;n.match=match;n.keyHint=hint;
+                n.discoveredFrame=frameGeneration;
+                for(void* cur=nativeTransform;cur && cur!=mainNativeTransform && n.chain.size()<48;)
                 {
-                    partialRegions.insert(match.unit);
-                    return true;
+                    void* parent=NativeParent(cur);
+                    n.chain.push_back({NativeId(cur),NativeId(parent)});
+                    cur=parent;
                 }
-            return false;
+                nodes.insert_or_assign(transformId,std::move(n));
+            }
+            partialRegions.insert(match.unit);
+            return true;
         }
-        bool DiscoverVisuals(const std::vector<VisualEvent>& events,const std::unordered_map<int,std::string>& scanned)
+        bool DiscoverVisuals(const std::vector<VisualEvent>& events,const std::unordered_map<int,std::string>& scanned,
+            const std::vector<ReparentNotice>& reparents)
         {
             const bool questInterested=NeedsQuestLayoutOrVisibility(*settings);
-            if(events.empty())return false;
-            // Generic effects inherit scale from an owning HUD unit. Direct
-            // graphics still register immediately, including new unit drawings.
-            struct Request {std::string path;int transform;bool subtree,playback;int graphic;bool drawingsOnly;};
+            if(events.empty() && reparents.empty())return false;
+            struct Request {std::string path;int transform;void* nativeTransform;bool subtree,playback;int graphic;bool drawingsOnly;};
             std::vector<Request> requests;
             std::unordered_map<int,size_t> requestIndex;
-            auto request=[&](const std::string& path,int transform,bool subtree,bool playback=false,int graphic=0,bool drawingsOnly=false){
+            auto request=[&](const std::string& path,int transform,void* nativeT,bool subtree,bool playback=false,int graphic=0,bool drawingsOnly=false){
                 auto [it,inserted]=requestIndex.try_emplace(transform,requests.size());
-                if(inserted)requests.push_back({path,transform,subtree,playback,graphic,drawingsOnly});
+                if(inserted)requests.push_back({path,transform,nativeT,subtree,playback,graphic,drawingsOnly});
                 else {
                     auto& existing=requests[it->second];
                     if(subtree && existing.subtree)existing.drawingsOnly&=drawingsOnly;
@@ -1304,142 +1627,154 @@ namespace HUD
                     if(graphic)existing.graphic=graphic;
                 }
             };
-            std::unordered_map<int,std::string> eventPaths;
-            std::unordered_set<int> outside;
+            std::unordered_map<void*,std::string> eventPaths;
+            std::unordered_set<void*> outside;
             std::unordered_set<int> scopedQuestRoots;
             bool scopedQuestTouched=false;
-            eventPaths.emplace(rootTransformId,"");
+            if(mainNativeTransform)eventPaths.emplace(mainNativeTransform,"");
             for(const auto& scope:regions)if(scope.transform && Resolve(scope.object)==scope.token)
             {
-                eventPaths.emplace(scope.transform,scope.path);
-                if(settings->scale!=1 && scope.preset==UI::QuestTracking && !scope.visibilityOnly)scopedQuestRoots.insert(scope.transform);
+                if(void* nativeT=NativePtr(Resolve(scope.transform)))
+                {
+                    eventPaths.emplace(nativeT,scope.path);
+                    if(settings->scale!=1 && scope.preset==UI::QuestTracking && !scope.visibilityOnly)scopedQuestRoots.insert(scope.transform);
+                }
             }
-            auto eventPath=[&](auto&& self,int transform,unsigned depth)->bool {
-                if(eventPaths.count(transform))return true;
-                if(!transform || depth>=48 || outside.count(transform))return false;
-                const int parent=Parent(transform);
-                if(!self(self,parent,depth+1)){outside.insert(transform);return false;}
-                auto* value=Resolve(transform);if(!value){outside.insert(transform);return false;}
+            auto eventPath=[&](auto&& self,void* nativeT,unsigned depth)->bool {
+                if(eventPaths.count(nativeT))return true;
+                if(!nativeT || depth>=48 || outside.count(nativeT))return false;
+                void* parent=NativeParent(nativeT);
+                if(!self(self,parent,depth+1)){outside.insert(nativeT);return false;}
+                const auto name=NativeTransformName(nativeT);
+                if(name.empty()){outside.insert(nativeT);return false;}
                 const auto& prefix=eventPaths.at(parent);
-                eventPaths.emplace(transform,prefix+(prefix.empty()?"":"/")+Name(value));return true;
+                std::string full;
+                full.reserve(prefix.size()+(prefix.empty()?0:1)+name.size());
+                full.append(prefix);
+                if(!prefix.empty())full.push_back('/');
+                full.append(name.data(),name.size());
+                eventPaths.emplace(nativeT,std::move(full));
+                return true;
             };
             const auto registeredRegionCount=regions.size();
-            auto coveredByInitialScan=[&](int transform,const std::string& path){
+            auto coveredByInitialScan=[&](int transformId,void* nativeT,const std::string& path){
                 if(scanned.empty() || regions.size()!=registeredRegionCount)return false;
-                const auto node=nodes.find(transform);
-                if(node==nodes.end() || node->second.path!=path || Resolve(transform)!=node->second.transformToken)return false;
-                for(unsigned depth=0;transform && depth<=32;++depth,transform=Parent(transform))
-                    if(const auto scan=scanned.find(transform);scan!=scanned.end() && Within(path,scan->second))return true;
+                const auto node=nodes.find(transformId);
+                if(node==nodes.end() || node->second.path!=path || node->second.nativeTransform!=nativeT)return false;
+                for(void* t=nativeT;t;t=NativeParent(t))
+                    if(const auto scan=scanned.find(NativeId(t));scan!=scanned.end() && Within(path,scan->second))return true;
                 return false;
             };
+            // Re-evaluate subtrees reparented from or into hidden HUD roots.
+            for(const auto& moved:reparents)
+            {
+                auto* m=Resolve(moved.id);
+                if(!m || NativePtr(m)!=moved.nativeTransform)continue;
+                if(!eventPath(eventPath,moved.nativeTransform,0))continue;
+                const auto& path=eventPaths.at(moved.nativeTransform);
+                if(Forbidden(path))continue;
+                if(SubtreeHasVisibilityTarget(path))
+                    request(path,moved.id,moved.nativeTransform,true,false,0,!LayoutDemand() || maskOwnership.seeded);
+                else if(effectiveMask&KeyHintsMask)
+                {
+                    for(void* t=moved.nativeTransform;t && t!=mainNativeTransform;t=NativeParent(t))
+                    {
+                        const auto n=nodes.find(NativeId(t));
+                        if(n!=nodes.end() && n->second.nativeTransform==t && n->second.keyHint.isHint)
+                        {request(path,moved.id,moved.nativeTransform,true,false,0,true);break;}
+                    }
+                }
+            }
             for(const auto& event:events)
             {
                 auto* component=Resolve(event.id);if(!component || component!=event.token)continue;
-                auto* object=event.gameObject?component:api.owner(component,nullptr);
-                auto* transform=object?api.transform(object,nullptr):nullptr;if(!transform)continue;
-                const int transformId=Id(transform),objectId=Id(object);
-                resolved.Store(transformId,transform);
+                void* nativeComp=NativePtr(component);if(!nativeComp)continue;
+                void* nativeGO=event.gameObject?nativeComp:NativeOwner(nativeComp);
+                void* nativeT=NativeTransformOf(nativeGO);if(!nativeT)continue;
+                const int transformId=NativeId(nativeT),objectId=NativeId(nativeGO);
                 if(scopedQuestRoots.count(transformId))scopedQuestTouched=true;
-                if(const auto cached=nodes.find(transformId);cached!=nodes.end() && cached->second.transformToken==transform && cached->second.object==objectId)
+                if(const auto cached=nodes.find(transformId);cached!=nodes.end() && cached->second.nativeTransform==nativeT && cached->second.object==objectId)
                 {
                     const auto& node=cached->second;
                     if(!node.chain.empty() && scopedQuestRoots.count(node.chain.back().second))scopedQuestTouched=true;
                     if(!event.subtree && node.graphic==event.id && node.graphicToken==component &&
-                        std::all_of(node.chain.begin(),node.chain.end(),[](const auto& edge){return Parent(edge.first)==edge.second;}))continue;
+                        NativeChainIntact(nativeT,node.chain))continue;
                 }
-                const bool onHud=eventPath(eventPath,transformId,0);
+                const bool onHud=eventPath(eventPath,nativeT,0);
                 const auto scope=onHud?std::find_if(regions.begin(),regions.end(),[&](const Region& r){
-                    return Within(eventPaths.at(transformId),r.path) && RegionNeeded(r);
+                    return Within(eventPaths.at(nativeT),r.path) && RegionNeeded(r);
                 }):regions.end();
-                if(onHud && event.preset==UI::PresetCount && BoundCombatPath(eventPaths.at(transformId)) && !SubtreeHasVisibilityTarget(eventPaths.at(transformId)))
-                {
-                    // An early mount can precede page binding. Adopt that source at render as well.
-                    if(!combat.routes.count(transform))LearnCombatRoute(transform);
-                    const auto route=combat.routes.find(transform);
-                    bool underHint=route!=combat.routes.end() && combat.hints.count(route->second.chain.back());
-                    if((effectiveMask&KeyHintsMask) && route==combat.routes.end())
-                        for(int t=transformId;t && t!=rootTransformId;t=Parent(t))
-                            if(combat.hints.count(Resolve(t))){underHint=true;break;}
-                    if((effectiveMask&KeyHintsMask) && underHint)
-                        request(eventPaths.at(transformId),transformId,event.subtree,event.playback,
-                            !event.subtree && !event.gameObject?event.id:0);
-                    continue;
-                }
-                if(event.drawingsOnly && onHud && scope!=regions.end() && BoundCombatPath(eventPaths.at(transformId)))
-                {
-                    const auto& path=eventPaths.at(transformId);
-                    if(!Forbidden(path))request(path,transformId,true,event.playback,0,true);
-                    continue;
-                }
                 const bool internalSubtree=scope!=regions.end() && !scope->transform && event.subtree && event.preset==UI::PresetCount;
-                const bool structuralOnly=internalSubtree && !SubtreeHasVisibilityTarget(eventPaths.at(transformId));
+                const bool hasVisTarget=onHud && SubtreeHasVisibilityTarget(eventPaths.at(nativeT));
+                bool hintBranch=false;
+                if(internalSubtree && !hasVisTarget && (effectiveMask&KeyHintsMask))
+                {
+                    const auto& path=eventPaths.at(nativeT);
+                    if(Within(path,SkillHudPath) || Within(path,TeamHudPath))
+                    {
+                        for(void* t=nativeT;t && t!=mainNativeTransform;t=NativeParent(t))
+                        {
+                            const auto n=nodes.find(NativeId(t));
+                            if(n!=nodes.end() && n->second.nativeTransform==t && n->second.keyHint.isHint && Within(path,n->second.path))
+                            {hintBranch=true;break;}
+                        }
+                    }
+                }
+                const bool structuralOnly=internalSubtree && !hasVisTarget && !hintBranch;
                 const bool questBranch=structuralOnly && questInterested && std::any_of(regions.begin(),regions.end(),[&](const Region& r){
-                    return r.preset==UI::QuestTracking && Within(eventPaths.at(transformId),r.path);
+                    return r.preset==UI::QuestTracking && Within(eventPaths.at(nativeT),r.path);
                 });
                 if(structuralOnly && event.gameObject && !questBranch)
                 {
-                    const auto& path=eventPaths.at(transformId);
-                    if(Forbidden(path))continue;
-                    bool hintBranch=false;
-                    if((effectiveMask&KeyHintsMask) && (Within(path,SkillHudPath) || Within(path,TeamHudPath)))
-                    {
-                        int t=transformId;
-                        for(unsigned depth=0;t && t!=rootTransformId && depth<48;++depth,t=Parent(t))
-                        {
-                            const auto n=nodes.find(t);
-                            if(n!=nodes.end() && n->second.keyHint.isHint && Resolve(t)==n->second.transformToken &&
-                                Within(path,n->second.path)){hintBranch=true;break;}
-                        }
-                    }
-                    if(!hintBranch)
-                    {
-                        partialRegions.insert(scope->path);
-                        continue;
-                    }
-                }
-                if(scope==regions.end())continue;
-                const auto& path=eventPaths.at(transformId);
-                if(Forbidden(path))continue;
-                if(!event.subtree && event.preset==UI::PresetCount && InheritsBoundLayout(path,transformId))
-                {
+                    if(Forbidden(eventPaths.at(nativeT)))continue;
+                    partialRegions.insert(scope->path);
                     continue;
                 }
+                if(scope==regions.end())continue;
+                const auto& path=eventPaths.at(nativeT);
+                if(Forbidden(path))continue;
+                if(!event.subtree && event.preset==UI::PresetCount &&
+                    InheritsBoundLayout(path,nativeT,transformId,!event.gameObject?component:nullptr))
+                    continue;
                 if(event.rowId)
                 {
-                    // The option may be pooled or reparented between the add and render callbacks.
                     auto* row=Resolve(event.rowId);
                     if(row!=event.rowToken)continue;
-                    auto* owner=api.owner(row,nullptr);
-                    auto* target=owner?api.transform(owner,nullptr):nullptr;
-                    const auto relative=Path(target,transform);
+                    void* rowNativeT=NativeTransformFromManaged(row,false);
+                    const auto relative=NativePath(rowNativeT,nativeT);
                     if(!relative.empty())
                     {
                         const auto rowPath=path+"/"+relative;
-                        const int rowTransform=Id(target);
-                        if(!Forbidden(rowPath) && !InheritsBoundLayout(rowPath,rowTransform))
+                        const int rowTransform=NativeId(rowNativeT);
+                        if(!Forbidden(rowPath) && !InheritsBoundLayout(rowPath,rowNativeT,rowTransform,nullptr))
                         {
                             const bool drawingsOnly=SubtreeHasVisibilityTarget(rowPath) && (!LayoutDemand() || maskOwnership.seeded);
-                            request(rowPath,rowTransform,true,false,0,drawingsOnly);
+                            request(rowPath,rowTransform,rowNativeT,true,false,0,drawingsOnly);
                         }
                     }
                     continue;
                 }
                 if(structuralOnly)
                 {
-                    if(coveredByInitialScan(transformId,path))continue;
+                    if(coveredByInitialScan(transformId,nativeT,path))continue;
                     partialRegions.insert(scope->path);
-                    QueueStructuralNode(transformId,transform,0);
+                    QueueStructuralNode(transformId,nativeT,0);
                 }
-                else request(path,transformId,event.subtree,event.playback,
-                    !event.subtree && !event.gameObject && event.preset==UI::PresetCount?event.id:0);
+                else
+                {
+                    // Dynamic effects in hidden regions only need concrete drawing components.
+                    const bool drawingsOnly=event.drawingsOnly ||
+                        (event.subtree && (event.gameObject || hintBranch) && (hasVisTarget || hintBranch) && (!LayoutDemand() || maskOwnership.seeded));
+                    request(path,transformId,nativeT,event.subtree,event.playback,
+                        !event.subtree && !event.gameObject && event.preset==UI::PresetCount?event.id:0,drawingsOnly);
+                }
             }
-            // If an ancestor scan reaches a limit, keep its nested requests.
-            // Playback can reuse drawing metadata, so it only covers playback.
-            const auto discoverDrawingComponents=[&](void* root,const std::string& rootPath){
+            const auto discoverDrawingComponents=[&](void* rootNative,const std::string& rootPath){
                 if(!api.drawingComponentsInChildren)return false;
                 void* types[]={HudComponentType("Graphic"),HudComponentType("Renderer")};
                 if(!types[0] || !types[1])return false;
-                auto* rootObject=api.owner(root,nullptr);
+                auto* rootObject=Resolve(NativeId(NativeOwner(rootNative)));
+                if(!rootObject)return false;
                 for(unsigned kind=0;kind<2;++kind)
                 {
                     const bool graphic=kind==0;
@@ -1452,18 +1787,25 @@ namespace HUD
                     {
                         auto* component=ReadField<void*>(array,0x20+i*sizeof(void*));
                         if(!component)continue;
-                        auto* object=api.owner(component,nullptr);
-                        auto* transform=object?api.transform(object,nullptr):nullptr;
-                        const int id=Id(transform);
-                        if(!id || !eventPath(eventPath,id,0))continue;
-                        const auto& path=eventPaths.at(id);
+                        void* nativeComp=NativePtr(component);
+                        void* nativeGO=NativeOwner(nativeComp);
+                        void* nativeT=NativeTransformOf(nativeGO);
+                        const int id=NativeId(nativeT);
+                        if(!id || !eventPath(eventPath,nativeT,0))continue;
+                        const auto& path=eventPaths.at(nativeT);
                         if(!Within(path,rootPath) || Forbidden(path))continue;
+                        auto* object=Resolve(NativeId(nativeGO));if(!object)continue;
                         auto* drawing=graphic?Component(object,"CanvasRenderer"):component;
                         if(!drawing)continue;
                         const auto known=records.find(Id(drawing));
                         if(known!=records.end() && known->second.token==drawing && known->second.objectToken==object &&
-                            known->second.path==path && (!graphic || known->second.graphicToken==component) && Identity(known->second))continue;
-                        DiscoverRegion({path,UI::AllMainUi},true,false,transform,false,false,graphic?Id(component):0,graphic?nullptr:component);
+                            known->second.path==path && (!graphic || known->second.graphicToken==component) && Identity(known->second))
+                        {
+                            if(!known->second.layoutOnly && HiddenNow(known->second) && !hiddenNativeById.count(known->first))
+                                added.insert(known->first);
+                            continue;
+                        }
+                        DiscoverRegion({path,UI::AllMainUi},true,false,nativeT,false,false,graphic?Id(component):0,graphic?nullptr:component);
                     }
                 }
                 return true;
@@ -1471,36 +1813,55 @@ namespace HUD
             std::unordered_set<int> completedRequests,completedDrawingRequests;
             auto discover=[&](const Request& entry)
             {
-                if(coveredByInitialScan(entry.transform,entry.path))return;
-                int ancestor=Parent(entry.transform);
-                for(unsigned depth=0;ancestor && depth<32;++depth,ancestor=Parent(ancestor))
-                    if(completedRequests.count(ancestor) || (entry.drawingsOnly && completedDrawingRequests.count(ancestor)))
+                if(coveredByInitialScan(entry.transform,entry.nativeTransform,entry.path))return;
+                for(void* anc=NativeParent(entry.nativeTransform);anc;anc=NativeParent(anc))
+                {
+                    const int ancId=NativeId(anc);
+                    if(completedRequests.count(ancId) || (entry.drawingsOnly && completedDrawingRequests.count(ancId)))
                     {
-                        const auto& scan=requests[requestIndex.at(ancestor)];
+                        const auto& scan=requests[requestIndex.at(ancId)];
                         if((!scan.playback || entry.playback) && Within(entry.path,scan.path))return;
                     }
-                auto* target=Resolve(entry.transform);
-                if(!target)return;
-                if(entry.drawingsOnly && discoverDrawingComponents(target,entry.path))
-                {
-                    completedDrawingRequests.insert(entry.transform);
-                    return;
                 }
-                if(const int scannedRoot=DiscoverRegion({entry.path,UI::AllMainUi},true,entry.subtree,target,
+                auto* managed=Resolve(entry.transform);
+                if(!managed || NativePtr(managed)!=entry.nativeTransform)return;
+                if(entry.drawingsOnly)
+                {
+                    if(entry.playback)
+                    {
+                        const auto scannedIt=hiddenEffectsScanned.find(entry.nativeTransform);
+                        if(scannedIt!=hiddenEffectsScanned.end() && scannedIt->second.first==entry.transform &&
+                            scannedIt->second.second==NativeChildCount(entry.nativeTransform))
+                        {
+                            completedDrawingRequests.insert(entry.transform);
+                            return;
+                        }
+                    }
+                    if(discoverDrawingComponents(entry.nativeTransform,entry.path))
+                    {
+                        if(hiddenEffectsScanned.size()<NodeLimit)
+                            hiddenEffectsScanned[entry.nativeTransform]={entry.transform,NativeChildCount(entry.nativeTransform)};
+                        completedDrawingRequests.insert(entry.transform);
+                        return;
+                    }
+                }
+                if(const int scannedRoot=DiscoverRegion({entry.path,UI::AllMainUi},true,entry.subtree,entry.nativeTransform,
                     entry.playback,false,entry.graphic))
                     completedRequests.insert(scannedRoot);
                 // A newly reported key graphic can own renderer-only children.
-                // Follow this concrete target even if its effect was reported first.
-                if(!entry.subtree && (effectiveMask&KeyHintsMask) && !BoundCombatPath(entry.path))
+                if(!entry.subtree && (effectiveMask&KeyHintsMask))
                 {
                     const auto node=nodes.find(entry.transform);
-                    if(node!=nodes.end() && node->second.transformToken==target && node->second.keyHint.isHint)
+                    if(node!=nodes.end() && node->second.nativeTransform==entry.nativeTransform && node->second.keyHint.isHint)
                     {
-                        const int count=api.count(target,nullptr);
-                        for(int i=0;count<=1024 && i<count;++i)
+                        if(NativeChildCount(entry.nativeTransform)>0 && !discoverDrawingComponents(entry.nativeTransform,entry.path))
                         {
-                            auto* child=api.child(target,i,nullptr);
-                            QueueStructuralNode(Id(child),child,1);
+                            const int count=NativeChildCount(entry.nativeTransform);
+                            for(int i=0;count<=1024 && i<count;++i)
+                            {
+                                void* child=NativeChild(entry.nativeTransform,i);
+                                QueueStructuralNode(NativeId(child),child,1);
+                            }
                         }
                     }
                 }
@@ -1509,15 +1870,16 @@ namespace HUD
             for(size_t index=0;index<requests.size();++index)
             {
                 const auto& entry=requests[index];
-                int ancestor=Parent(entry.transform);
                 bool nested=false;
-                for(unsigned depth=0;ancestor && depth<32;++depth,ancestor=Parent(ancestor))
-                    if(const auto it=requestIndex.find(ancestor);it!=requestIndex.end())
+                for(void* anc=NativeParent(entry.nativeTransform);anc;anc=NativeParent(anc))
+                {
+                    if(const auto it=requestIndex.find(NativeId(anc));it!=requestIndex.end())
                     {
                         const auto& parent=requests[it->second];
                         if(parent.subtree && (!parent.playback || entry.playback) && Within(entry.path,parent.path))
                         {nested=true;break;}
                     }
+                }
                 if(nested)nestedRequests.push_back(index);
                 else discover(entry);
             }
@@ -1531,33 +1893,25 @@ namespace HUD
                 if(Within(region.path,path))return path;
             return region.path;
         }
-        bool SetLayoutChain(Record& r)
+        bool SetLayoutChain(Record& r,void* nativeTransform)
         {
             r.chain.clear();
-            int current=r.transform;
-            for(unsigned depth=0;current && current!=r.anchorTransform && depth<48;++depth)
+            void* anchorNative=r.layoutSource?NativePtr(Resolve(r.anchorTransform)):mainNativeTransform;
+            if(!nativeTransform || !anchorNative)return false;
+            void* cur=nativeTransform;
+            for(unsigned depth=0;cur && cur!=anchorNative && depth<48;++depth)
             {
-                const int parent=Parent(current);
-                if(r.layoutSource && parent==rootTransformId)return false;
-                r.chain.push_back({current,parent});current=parent;
+                void* parent=NativeParent(cur);
+                if(r.layoutSource && parent==mainNativeTransform)return false;
+                r.chain.push_back({NativeId(cur),NativeId(parent)});
+                cur=parent;
             }
-            return current==r.anchorTransform;
+            return cur==anchorNative;
         }
-        Record* CacheLayoutRoot(const std::string& path,const Match& match,bool margin,bool scale,const Region* scope=nullptr,void* boundTransform=nullptr)
+        Record* CacheLayoutRoot(const std::string& path,const Match& match,bool margin,bool scale,const Region* scope=nullptr)
         {
             if(Forbidden(path) || path=="GrpMainPage")return nullptr;
             if(scope && scope->directLayout)SeedMaskOwnership();
-            if(boundTransform)
-            {
-                const auto cached=layoutPaths.find(path);
-                if(cached!=layoutPaths.end() && (cached->second!=Id(boundTransform) || records.at(cached->second).token!=boundTransform))
-                {
-                    auto& previous=records.at(cached->second);
-                    RestoreLayout(previous);maskRecords.erase(previous.id);records.erase(previous.id);
-                    layoutIds.erase(std::remove(layoutIds.begin(),layoutIds.end(),cached->second),layoutIds.end());
-                    layoutPaths.erase(cached);unitBindings.erase(path);
-                }
-            }
             if(const auto cached=layoutPaths.find(path);cached!=layoutPaths.end())
             {
                 auto& r=records.at(cached->second);
@@ -1567,302 +1921,57 @@ namespace HUD
                     if(!Identity(r))
                     {
                         RestoreLayout(r);
-                        if(!SetLayoutChain(r))return nullptr;
+                        if(!SetLayoutChain(r,NativePtr(r.token)))return nullptr;
                         added.insert(r.id);
                     }
-                    r.layoutSource=scope->source;r.layoutSourceToken=scope->sourceToken;r.registryMasks=scope->directLayout;
+                    r.layoutSource=scope->source;r.layoutSourceToken=scope->sourceToken;r.registryMasks=scope->directLayout || maskOwnership.seeded;
                 }
                 r.match.presets|=match.presets;r.match.edges|=match.edges;
                 r.match.topRight=r.match.topRight || match.topRight;r.marginRoot=r.marginRoot || margin;r.scaleRoot=r.scaleRoot || scale;return &r;
             }
-            auto* transform=boundTransform?boundTransform:(scope?Resolve(scope->transform):Relative(Resolve(rootTransformId),path));if(!transform)return nullptr;
-            const int id=Id(transform);if(records.count(id))return nullptr;
-            auto* object=api.owner(transform,nullptr);if(!object)return nullptr;
-            const bool rect=Component(object,"RectTransform")!=nullptr;
+            auto* transform=scope?Resolve(scope->transform):Relative(Resolve(rootTransformId),path);if(!transform)return nullptr;
+            void* nativeT=NativePtr(transform);if(!nativeT)return nullptr;
+            const int id=NativeId(nativeT);if(!id || records.count(id))return nullptr;
+            void* nativeGO=NativeOwner(nativeT);
+            auto* object=Resolve(NativeId(nativeGO));if(!object)return nullptr;
+            const bool rect=HasRect(object);
             if(!rect && !scope)return nullptr;
-            Record r;r.id=id;r.object=Id(object);r.objectToken=object;r.transform=id;r.token=transform;r.path=path;r.kind="HUDLayout";
+            Record r;r.id=id;r.object=NativeId(nativeGO);r.objectToken=object;r.transform=id;r.token=transform;r.path=path;r.kind="HUDLayout";
             r.anchor=rootId;r.anchorTransform=rootTransformId;r.layoutOnly=r.layoutRoot=r.rectKnown=true;r.rect=rect;
             r.marginRoot=margin;r.scaleRoot=scale;r.match=match;r.match.unit=path;
+            r.registryMasks=maskOwnership.seeded;
             if(scope)
             {
                 r.anchor=r.anchorTransform=scope->canvasTransform;
-                r.layoutSource=scope->source;r.layoutSourceToken=scope->sourceToken;r.registryMasks=scope->directLayout;
+                r.layoutSource=scope->source;r.layoutSourceToken=scope->sourceToken;r.registryMasks=scope->directLayout || maskOwnership.seeded;
             }
-            if(!SetLayoutChain(r))return nullptr;
+            if(!SetLayoutChain(r,nativeT))return nullptr;
             auto& stored=records.emplace(id,std::move(r)).first->second;
             if(!stored.registryMasks)SetRecordMasks(stored,UiComponent(object,rect,"SmoothMask"),UiComponent(object,rect,"RectMask2D"));
             added.insert(id);layoutIds.push_back(id);layoutPaths.emplace(path,id);return &stored;
         }
         void EnsureScopedQuestLayouts()
         {
-            std::unordered_map<int,const Region*> scopes;
+            std::unordered_map<void*,const Region*> scopes;
             for(const auto& region:regions)
                 if(region.preset==UI::QuestTracking && region.canvasTransform && !region.visibilityOnly &&
                     Resolve(region.source)==region.sourceToken && Resolve(region.object)==region.token)
-                    scopes.try_emplace(region.transform,&region);
+                    if(void* nativeT=NativePtr(Resolve(region.transform)))
+                        scopes.try_emplace(nativeT,&region);
 
-            for(const auto& [transform,scope]:scopes)
+            for(const auto& [nativeT,scope]:scopes)
             {
-                // Follow live ancestry: generated scope paths do not encode nesting.
-                int parent=Parent(transform);
-                if(Resolve(parent)==pagesTransform)continue;
+                void* canvasNative=NativePtr(Resolve(scope->canvasTransform));
+                void* parent=NativeParent(nativeT);
+                if(parent==pagesNativeTransform)continue;
                 unsigned depth=0;
-                for(;parent && parent!=scope->canvasTransform && parent!=rootTransformId && !scopes.count(parent) && depth<48;++depth)
-                    parent=Parent(parent);
-                if(parent!=scope->canvasTransform)continue;
+                for(;parent && parent!=canvasNative && parent!=mainNativeTransform && !scopes.count(parent) && depth<48;++depth)
+                    parent=NativeParent(parent);
+                if(parent!=canvasNative)continue;
                 Match match;match.presets=QuestTrackingMask;
                 CacheLayoutRoot(scope->path,match,false,true,scope);
             }
         }
-        void BindCombatHint(void* t)
-        {
-            if(!t || !(effectiveMask&KeyHintsMask))return;
-            const int id=Id(t);
-            const auto known=combat.hints.find(t);
-            if(known!=combat.hints.end() && known->second==id)return;
-            const auto path=Path(t,mainTransform);
-            if(!BoundCombatPath(path) || Forbidden(path))return;
-            combat.hints[t]=id;combat.knownKeys[t]=id;
-            RebindCombatRoutes(TakeCombatRoutes(t));
-            for(auto* a=t;a && !combat.areas.count(a);a=api.parent(a,nullptr))
-                combat.hintAncestors[a]=Id(a);
-            // Include renderer-only descendants of this particular key prefab.
-            DiscoverRegion({path,UI::KeyHints},true,true,t);
-        }
-        template<class F> void CombatChildren(void* parent,F visit)
-        {
-            if(!parent)return;
-            const int count=api.count(parent,nullptr);
-            if(count<0 || count>1024)return;
-            for(int i=0;i<count;++i)if(auto* t=api.child(parent,i,nullptr))visit(t);
-        }
-        void BindUnrecognizedBranch(void* t)
-        {
-            if(!(effectiveMask&KeyHintsMask))return;
-            const auto path=Path(t,mainTransform);
-            if(Forbidden(path))return;
-            if(combat.fallbacks.emplace(t,CombatBindings::Branch{Id(t),path}).second)
-            {
-                RebindCombatRoutes(TakeCombatRoutes(t));
-                if(!SubtreeHasVisibilityTarget(path))DiscoverRegion({path,UI::KeyHints},true,true,t);
-            }
-        }
-        void BindCombatUnit(void* t,bool team)
-        {
-            const auto path=Path(t,mainTransform);
-            auto match=Classify(path,regions);
-            if(Forbidden(path))return;
-            if(match.unit!=path){BindUnrecognizedBranch(t);return;}
-            if(settings->scale!=1 || MarginNeeded(match.edges))
-            {
-                if(auto* r=CacheLayoutRoot(path,match,team,true,nullptr,t))
-                {r->registryMasks=true;combat.units[t]=r->id;}
-            }
-            if(team && (effectiveMask&KeyHintsMask))
-            {
-                auto* row=Component(api.owner(t,nullptr),"MonoTeamBtn");
-                if(!row){BindUnrecognizedBranch(t);return;}
-                auto* pc=ReadField<void*>(row,Native::Combat72::TeamPcGroup);
-                auto& previous=combat.rowDigits[Id(t)];
-                if(previous.second && previous.second!=pc && Resolve(previous.first)==previous.second)
-                {
-                    // Reusing a row can switch its serialized number group without moving either object.
-                    combat.hints.erase(previous.second);combat.knownKeys.erase(previous.second);
-                    RebindCombatRoutes(TakeCombatRoutes(previous.second));
-                    const auto oldPath=Path(previous.second,mainTransform);
-                    if(BoundCombatPath(oldPath) && !Forbidden(oldPath))
-                        DiscoverRegion({oldPath,UI::Team},true,true,previous.second);
-                }
-                previous={Id(pc),pc};
-                if(pc && !Path(pc,t).empty())BindCombatHint(pc);
-                // TryGetInstance(index) only reads an already mounted slot.
-                auto* plugin=ReadField<void*>(row,Native::Combat72::TeamPrefabPlugin);
-                auto* slots=plugin?ReadField<void*>(plugin,Native::Combat72::PrefabSlots):nullptr;
-                const auto count=slots?ReadField<size_t>(slots,0x18):0;
-                for(size_t i=0;i<count && count<=1024;++i)
-                {
-                    auto* key=api.mountedPrefab(plugin,static_cast<int>(i),nullptr);
-                    if(key && !Path(key,t).empty() && Component(api.owner(key,nullptr),"MonoControlElement"))
-                        BindCombatHint(key);
-                }
-            }
-        }
-        void BindCombat(bool settingsChanged)
-        {
-            if(!api.canvasRegistry || !api.clipRegistry)return;
-            for(const auto& [id,source]:combat.createdUnits)
-            {
-                if(Resolve(id)!=source.first)continue;
-                auto* t=source.first;
-                RebindCombatRoutes(TakeCombatRoutes(t));
-                const auto path=Path(t,mainTransform);
-                if(!Within(path,source.second?TeamHudPath:SkillHudPath) || Forbidden(path))continue;
-                if(!BoundCombatPath(path))combat.hierarchyChanged=true;
-                if(!source.second)
-                {
-                    while(t && !combat.slotParents.count(api.parent(t,nullptr)))t=api.parent(t,nullptr);
-                    if(!t){combat.hierarchyChanged=true;continue;}
-                    if(combat.units.count(t))continue;
-                }
-                combat.moved[Id(t)]=t;
-            }
-            combat.createdUnits.clear();
-            const bool rebuild=settingsChanged || combat.hierarchyChanged;
-            // A pooled transform can keep its instance ID and acquire a new owner.
-            if(std::exchange(combat.detached,false))
-            {
-                for(auto it=records.begin();it!=records.end();)
-                {
-                    auto& r=it->second;
-                    const bool touched=(r.match.presets&KeyHintAreas) && std::any_of(r.chain.begin(),r.chain.end(),
-                        [](const auto& edge){return combat.moved.count(edge.first);});
-                    if(!touched || Identity(r)){++it;continue;}
-                    Restore(r);hiddenDrawings.erase(r.id);maskRecords.erase(r.id);
-                    if(r.layoutRoot)
-                    {
-                        const auto cached=layoutPaths.find(r.path);
-                        if(cached!=layoutPaths.end() && cached->second==r.id)layoutPaths.erase(cached);
-                        unitBindings.erase(r.path);combat.units.erase(r.token);
-                    }
-                    it=records.erase(it);
-                }
-                PruneLayoutCache();
-                for(auto it=combat.knownKeys.begin();it!=combat.knownKeys.end();)
-                {
-                    const int id=it->second;
-                    if(Resolve(id)!=it->first){combat.hints.erase(it->first);it=combat.knownKeys.erase(it);continue;}
-                    const auto node=nodes.find(id);
-                    if(combat.moved.count(id) || (node!=nodes.end() &&
-                        std::any_of(node->second.chain.begin(),node->second.chain.end(),
-                            [](const auto& e){return combat.moved.count(e.first);})))
-                    {
-                        combat.hints.erase(it->first);combat.moved[id]=it->first;
-                    }
-                    ++it;
-                }
-            }
-            if(rebuild)
-            {
-                combat.hierarchyChanged=false;
-                for(const auto& [area,path]:combat.areas)
-                    if(!SubtreeHasVisibilityTarget(path))InvalidateCoverage(path);
-                for(auto it=combat.fallbacks.begin();it!=combat.fallbacks.end();)
-                {
-                    const auto known=nodes.find(it->second.id);
-                    if(!(effectiveMask&KeyHintsMask) || Resolve(it->second.id)!=it->first ||
-                        Path(it->first,mainTransform)!=it->second.path || known==nodes.end())it=combat.fallbacks.erase(it);
-                    else ++it;
-                }
-                combat.areas.clear();combat.units.clear();combat.branches.clear();combat.slotParents.clear();
-                if(!(effectiveMask&KeyHintsMask)){combat.hints.clear();combat.hintMembers.clear();}
-                for(bool team:{false,true})
-                {
-                    const auto areaPath=team?TeamHudPath:SkillHudPath;
-                    const auto preset=team?UI::Team:UI::SkillControls;
-                    if(!RegionNeeded({areaPath,preset,Edges(preset)}))continue;
-                    auto* area=Relative(mainTransform,areaPath);
-                    if(!area)continue;
-                    combat.branches.insert(area);
-                    auto* owner=Component(api.owner(area,nullptr),team?"MonoTeamButtonContainer":"MonoActionPanelContainer");
-                    if(!owner)continue;
-                    auto* slots=team?Relative(area,"Content"):nullptr;
-                    if(!team)
-                    {
-                        auto* active=ReadField<void*>(owner,Native::Combat72::ActivePanel);
-                        auto* go=active?api.owner(active,nullptr):nullptr;
-                        auto* t=go?api.transform(go,nullptr):nullptr;
-                        if(t && !Path(t,area).empty() && Name(t)=="ActionBtnPanel")slots=t;
-                        else slots=Relative(area,"ActionBtnPanel");
-                    }
-                    if(!slots)continue;
-                    auto* panel=team?nullptr:Component(api.owner(slots,nullptr),"MonoActionBtnPanel");
-                    if(!team && !panel)continue;
-                    combat.areas.emplace(area,areaPath);
-                    for(auto* t=slots;t && t!=area;t=api.parent(t,nullptr))combat.branches.insert(t);
-                    if(effectiveMask&KeyHintsMask)
-                    {
-                        // Co-op and alternate layouts can live beside the normal slots.
-                        // Only the branches outside the verified owner keep structural discovery.
-                        for(auto* branch=slots;branch!=area;)
-                        {
-                            auto* parent=api.parent(branch,nullptr);
-                            if(!parent)break;
-                            CombatChildren(parent,[&](void* sibling){if(sibling!=branch)BindUnrecognizedBranch(sibling);});
-                            branch=parent;
-                        }
-                    }
-                    combat.slotParents[slots]=team;
-                    const bool layout=settings->scale!=1 || MarginNeeded(Edges(preset));
-                    if(layout)SeedMaskOwnership();
-                    if(layout && !team)
-                    {
-                        auto match=Classify(areaPath,regions);
-                        if(auto* r=CacheLayoutRoot(areaPath,match,true,false))r->registryMasks=true;
-                    }
-                    CombatChildren(slots,[&](void* t){
-                        if(!team && Name(t)=="GrpSkill")
-                        {
-                            combat.branches.insert(t);combat.slotParents[t]=false;
-                            CombatChildren(t,[](void* slot){BindCombatUnit(slot,false);});
-                        }
-                        else BindCombatUnit(t,team);
-                    });
-                    if(panel && (effectiveMask&KeyHintsMask))
-                    {
-                        // MonoActionBtnPanel's live MonoControlElement slot fields in CN/OS 7.2.
-                        for(size_t offset=Native::Combat72::FirstSlotKey;offset<=Native::Combat72::LastSlotKey;offset+=sizeof(void*))
-                        {
-                            auto* key=ReadField<void*>(panel,offset);
-                            auto* go=key?api.owner(key,nullptr):nullptr;
-                            auto* t=go?api.transform(go,nullptr):nullptr;
-                            if(t && !Path(t,slots).empty())BindCombatHint(t);
-                        }
-                    }
-                }
-            }
-
-            for(const auto& [id,t]:combat.reportedKeys)if(Resolve(id)==t)BindCombatHint(t);
-            combat.reportedKeys.clear();
-            for(const auto& [id,t]:combat.moved)
-            {
-                if(Resolve(id)!=t)continue;
-                const auto path=Path(t,mainTransform);
-                if(!BoundCombatPath(path) || Forbidden(path))continue;
-                auto* destination=api.parent(t,nullptr);
-                const auto slot=combat.slotParents.find(destination);
-                if(slot!=combat.slotParents.end())BindCombatUnit(t,slot->second);
-                if((effectiveMask&KeyHintsMask) && combat.knownKeys.count(t))
-                {
-                    bool valid=Component(api.owner(t,nullptr),"MonoControlElement")!=nullptr;
-                    if(!valid && Within(path,TeamHudPath))
-                    {
-                        const auto match=Classify(path,regions);
-                        auto* unit=Relative(mainTransform,match.unit);
-                        auto* row=unit?Component(api.owner(unit,nullptr),"MonoTeamBtn"):nullptr;
-                        valid=row && ReadField<void*>(row,Native::Combat72::TeamPcGroup)==t;
-                    }
-                    if(valid){BindCombatHint(t);continue;}
-                }
-                if(SubtreeHasVisibilityTarget(path))DiscoverRegion({path,UI::AllMainUi},true,true,t);
-                else if(effectiveMask&KeyHintsMask)
-                {
-                    for(auto* parent=t;parent && parent!=mainTransform;parent=api.parent(parent,nullptr))
-                        if(combat.hints.count(parent)){DiscoverRegion({path,UI::KeyHints},true,true,t);break;}
-                }
-            }
-            // Settings or a page-layout rebuild can change which branch is authoritative.
-            // Preserve warm bindings for the very first play after that transition.
-            if(rebuild)
-            {
-                RouteSources sources;sources.reserve(combat.routes.size());
-                for(const auto& [t,route]:combat.routes)sources.emplace_back(t,route.id);
-                combat.routes.clear();combat.routedBelow.clear();
-                RebindCombatRoutes(sources);
-            }
-            else for(const auto& [id,t]:combat.moved)RebindCombatRoutes(TakeCombatRoutes(t));
-            combat.moved.clear();
-        }
-
         void EnsureLayoutRoots()
         {
             for(int id:layoutIds){auto& r=records.at(id);r.scaleRoot=false;r.match.topRight=false;}
@@ -1872,17 +1981,11 @@ namespace HUD
                 Match match;match.presets=uint32_t{1}<<region.preset;match.edges=region.edges;
                 CacheLayoutRoot(MarginPath(region),match,true,false);
             }
-            for(const auto& [transform,id]:combat.units)
-            {
-                auto found=records.find(id);
-                if(found!=records.end() && found->second.token==transform)found->second.scaleRoot=true;
-            }
             if(settings->scale==1 && !settings->alignRightButtons)return;
             std::unordered_map<std::string,Match> requests;
             for(const auto& pair:records)
             {
-                const auto& r=pair.second;if(r.layoutOnly || (r.match.presets&KeyHintAreas && std::any_of(combat.areas.begin(),combat.areas.end(),
-                    [&](const auto& area){return Within(r.path,area.second);})) || !r.scopePath.empty() || !LayoutNeeded(r.match) || r.match.unit.empty())continue;
+                const auto& r=pair.second;if(r.layoutOnly || !r.scopePath.empty() || !LayoutNeeded(r.match) || r.match.unit.empty())continue;
                 auto unit=Within(r.match.unit,"GrpMainPage/ChatArea/Chat/Content")?std::string("GrpMainPage/ChatArea/Chat/Content"):r.match.unit;
                 if(settings->scale!=1 && (r.match.presets&QuestTrackingMask))
                     for(const auto& region:regions)
@@ -1907,11 +2010,10 @@ namespace HUD
                 const bool target=LayoutNeeded(r);
                 if(target!=r.layoutTarget)layoutDirty.insert(r.id);
                 if(target && !r.rectKnown && Identity(r))
-                {r.rect=Component(Resolve(r.object),"RectTransform")!=nullptr;r.rectKnown=true;}
+                {r.rect=HasRect(Resolve(r.object));r.rectKnown=true;}
                 r.layoutTarget=target;
             }
         }
-
         void ObserveLayouts()
         {
             for(int id:layoutDirty)
@@ -1933,7 +2035,8 @@ namespace HUD
             if(auto it=layoutByTransform.find(transform);it!=layoutByTransform.end())
             {auto& r=*it->second;scale=r.layout.scale;local.x+=r.layout.position.x-r.currentPosition.x;local.y+=r.layout.position.y-r.currentPosition.y;}
             if(std::abs(rotation.x)+std::abs(rotation.y)>.0001f || !std::isfinite(local.x) || !std::isfinite(local.y) || !std::isfinite(scale.x) || !std::isfinite(scale.y))invalidMatrices.insert(transform);
-            const int parent=Parent(transform);const auto result=Product(MatrixOf(parent,depth+1),Transform({local.x,local.y},scale,rotation));
+            const int parent=NativeId(NativeParent(NativePtr(t)));
+            const auto result=Product(MatrixOf(parent,depth+1),Transform({local.x,local.y},scale,rotation));
             if(invalidMatrices.count(parent))invalidMatrices.insert(transform);matrices[transform]=result;return result;
         }
         struct Unit {int transform=0;V2 center{};bool active=false,visible=false,topRight=false;float alignment=0;};
@@ -1948,11 +2051,17 @@ namespace HUD
                 if(it==unitBindings.end())
                 {
                     UnitBinding binding;auto* t=Relative(Resolve(rootTransformId),r.match.unit);
-                    if(t){binding.transform=Id(t);binding.token=t;binding.rect=Component(api.owner(t,nullptr),"RectTransform")!=nullptr;binding.buttonToken=Relative(t,"Button");binding.button=Id(binding.buttonToken);}
+                    if(t)
+                    {
+                        void* nativeT=NativePtr(t);
+                        binding.transform=NativeId(nativeT);binding.token=t;
+                        binding.rect=HasRect(Resolve(NativeId(NativeOwner(nativeT))));
+                        binding.buttonToken=Relative(t,"Button");binding.button=Id(binding.buttonToken);
+                    }
                     it=unitBindings.emplace(r.match.unit,binding).first;
                 }
                 const auto& binding=it->second;auto* t=Resolve(binding.transform);
-                if(!t || t!=binding.token || Path(t,Resolve(rootTransformId))!=r.match.unit)continue;
+                if(!t || t!=binding.token || NativePath(NativePtr(t),mainNativeTransform)!=r.match.unit)continue;
                 unit.transform=binding.transform;
                 if(settings->alignRightButtons)
                 {
@@ -1975,7 +2084,6 @@ namespace HUD
             }
             return result;
         }
-
         void ApplyLayouts()
         {
             ObserveLayouts();auto units=Units();Rect rootRect{};api.rect(Resolve(rootTransformId),&rootRect,nullptr);
@@ -1988,7 +2096,8 @@ namespace HUD
                 V2 shift{},delta{};
                 if(!r.layoutSource)
                 {
-                    const int parent=Parent(r.transform);const auto parentMatrix=MatrixOf(parent);if(invalidMatrices.count(parent))continue;
+                    const int parent=NativeId(NativeParent(NativePtr(transform)));
+                    const auto parentMatrix=MatrixOf(parent);if(invalidMatrices.count(parent))continue;
                     const auto unit=units.find(r.match.unit);if(unit==units.end() || !unit->second.transform)continue;
                     shift.x=unit->second.alignment;
                     if(horizontal && r.marginRoot)
@@ -2001,8 +2110,6 @@ namespace HUD
                 }
                 r.canvasShift=shift;r.factor=r.applyScale?settings->scale:1.f;
                 const V3 desiredScale{r.layout.scale.x*r.factor,r.layout.scale.y*r.factor,r.layout.scale.z};
-                // Scale at the native pivot. Large layout rectangles and empty
-                // placeholder slots must not introduce a centering translation.
                 const auto desiredPosition=Add(r.layout.position,delta);
                 V3 currentScale{};api.scale(transform,&currentScale,nullptr);
                 if(!Same(currentScale,desiredScale)){api.setScale(transform,&desiredScale,nullptr);r.layout.changed=true;changedLayouts.insert(r.transform);}
@@ -2029,49 +2136,18 @@ namespace HUD
             for(int id:dirty)
             {
                 const auto it=records.find(id);
-                if(it==records.end())continue;
-                auto& r=it->second;
-                if(!r.layoutOnly && HiddenNow(r))hiddenDrawings.insert(id);
-                else {
-                    hiddenDrawings.erase(id);
-                    if(r.alphaChanged || r.rendererChanged)Guard([&]{Restore(r);});
-                }
+                if(it==records.end()){UnhideById(id,true);continue;}
+                const auto& r=it->second;
+                if(!r.layoutOnly && HiddenNow(r))HideDrawing(r);
+                else UnhideById(id,true);
             }
         }
-        void MaintainVisibility()
-        {
-            if(restored || faulted.load() || hiddenDrawings.empty())return;
-            if(Resolve(rootId)!=rootToken || Resolve(pageId)!=pageToken)return;
-            for(auto it=hiddenDrawings.begin();it!=hiddenDrawings.end();)
-            {
-                auto record=records.find(*it);
-                if(record==records.end() || Resolve(*it)!=record->second.token)
-                {it=hiddenDrawings.erase(it);continue;}
-                ++it;
-                auto& r=record->second;
-                Guard([&]{
-                    if(!Identity(r)){Restore(r);return;}
-                    auto* component=r.token;
-                    if(r.renderer)
-                    {
-                        if(api.rendererEnabled(component,nullptr) && Active(r.transform))
-                        {r.enabled=true;r.rendererChanged=true;api.setRendererEnabled(component,false,nullptr);}
-                    }
-                    else
-                    {
-                        Color color{};api.color(component,&color,nullptr);
-                        if(std::isfinite(color.a) && !Near(color.a,0,.00001f) && Active(r.transform))
-                        {r.alpha=color.a;r.alphaChanged=true;api.setAlpha(component,0.f,nullptr);}
-                    }
-                });
-            }
-        }
-        bool ParentLinear(const Record& r,std::unordered_map<int,Matrix>& cache,Matrix& result)
+        bool ParentLinear(void* nativeTransform,const Record& r,std::unordered_map<int,Matrix>& cache,Matrix& result)
         {
             result={};
+            if(!NativeChainIntact(nativeTransform,r.chain))return false;
             for(auto edge=r.chain.rbegin();edge!=r.chain.rend();++edge)
             {
-                if(!Resolve(edge->first) || Parent(edge->first)!=edge->second)return false;
                 const int id=edge->second;if(id==rootTransformId)continue;
                 if(const auto found=cache.find(id);found!=cache.end()){result=found->second;continue;}
                 auto* transform=Resolve(id);if(!transform)return false;
@@ -2083,9 +2159,15 @@ namespace HUD
         }
         void MaintainLayouts()
         {
-            if(maskOwnership.seeded && !LayoutDemand())maskOwnership={};
+            if(maskOwnership.seeded && !LayoutDemand()){maskOwnership={};maskBelowBloom.Clear();}
             if(!settings || restored || faulted.load() || maintainedLayouts.empty() || !LayoutDemand())return;
             if(Resolve(rootId)!=rootToken)return;
+            const bool mainActive=NativeIsActive(NativePtr(rootToken));
+            if(!mainActive && scopedLayoutNativeRoots.empty())
+            {
+                if(!changedLayouts.empty() || !maskOwnership.pending.empty())RefreshMasks();
+                return;
+            }
             std::unordered_map<int,Matrix> linears;
             // One controller owns each unit. Native animations keep all child
             // transforms; only the unit's position and scale are composed here.
@@ -2093,15 +2175,16 @@ namespace HUD
             {
                 const auto it=records.find(id);if(it==records.end())continue;
                 auto& r=it->second;if(!r.layoutTarget || (!r.applyScale && Same(r.canvasShift,V2{})))continue;
+                if(!r.layoutSource && !mainActive)continue;
                 if(r.layoutSource && (!Identity(r) || Resolve(r.layoutSource)!=r.layoutSourceToken))
                 {RestoreLayout(r);scopedLayoutsChanged=true;continue;}
                 auto* transform=Resolve(r.transform);if(!transform || transform!=r.token)continue;
-                if(r.chain.empty() || Parent(r.transform)!=r.chain.front().second)continue;
+                void* nativeT=NativePtr(transform);if(!nativeT)continue;
+                if(r.chain.empty() || NativeId(NativeParent(nativeT))!=r.chain.front().second)continue;
                 V3 scale=r.layout.applied?r.layout.appliedScale:r.layout.scale;
                 if(r.applyScale)
                 {
                     api.scale(transform,&scale,nullptr);
-                    // Without a translation, the animation owns the unit's position.
                     if(r.layout.applied && r.canvasShift.x==0 && r.canvasShift.y==0 &&
                         Same(scale,r.layout.appliedScale) && Same(r.layout.position,r.layout.appliedPosition))continue;
                 }
@@ -2114,19 +2197,17 @@ namespace HUD
                 {
                     if(Same(r.canvasShift,V2{}))
                     {
-                        if(!std::all_of(r.chain.begin(),r.chain.end(),[](const auto& edge){return Parent(edge.first)==edge.second;}))continue;
+                        if(!NativeChainIntact(nativeT,r.chain))continue;
                     }
                     else
                     {
                         Matrix parent{};
-                        if(!ParentLinear(r,linears,parent) || !InverseVector(parent,r.canvasShift,translation))continue;
+                        if(!ParentLinear(nativeT,r,linears,parent) || !InverseVector(parent,r.canvasShift,translation))continue;
                     }
                 }
                 V3 desiredScale=scale;
                 if(r.applyScale)
-                {
                     desiredScale={r.layout.scale.x*r.factor,r.layout.scale.y*r.factor,r.layout.scale.z};
-                }
                 const auto desired=Add(r.layout.position,translation);
                 if(r.applyScale && !Same(scale,desiredScale)){api.setScale(transform,&desiredScale,nullptr);r.layout.changed=true;changedLayouts.insert(r.transform);}
                 if(!Same(current,desired))
@@ -2145,17 +2226,20 @@ namespace HUD
             file<<"# MainUICustomizer: activeSelf<TAB>absolute UI path; HUD layout metadata; no text contents.\n";
             std::unordered_map<int,const Record*> byTransform;
             for(const auto& pair:records)if(pair.second.layoutRoot || !byTransform.count(pair.second.transform))byTransform[pair.second.transform]=&pair.second;
-            struct Item{void* transform;std::string path,scopePath;unsigned depth;};
-            auto* canvas=Find("/Canvas");auto* exportRoot=canvas?api.transform(canvas,nullptr):nullptr;
-            std::vector<Item> work{{exportRoot?exportRoot:Resolve(rootTransformId),exportRoot?"/Canvas":UI::MainPagePath,"",0}};size_t count=0;
+            struct Item{void* nativeTransform;std::string path,scopePath;unsigned depth;};
+            void* exportRoot=CanvasNativeTransform();
+            std::vector<Item> work{{exportRoot?exportRoot:mainNativeTransform,exportRoot?"/Canvas":UI::MainPagePath,"",0}};size_t count=0;
             while(!work.empty() && count++<20000)
             {
-                auto item=std::move(work.back());work.pop_back();if(!item.transform)continue;
-                const int transform=Id(item.transform);auto* object=api.owner(item.transform,nullptr);
+                auto item=std::move(work.back());work.pop_back();if(!item.nativeTransform)continue;
+                const int transform=NativeId(item.nativeTransform);
+                void* nativeGO=NativeOwner(item.nativeTransform);
+                auto* object=Resolve(NativeId(nativeGO));
+                auto* managedT=Resolve(transform);
                 if(Within(item.path,UI::MainPagePath))item.scopePath=item.path==UI::MainPagePath?std::string{}:item.path.substr(std::char_traits<char>::length(UI::MainPagePath)+1);
                 for(const auto& scope:regions)if(scope.transform==transform && Resolve(scope.object)==scope.token){item.scopePath=scope.path;break;}
                 const auto match=Classify(item.scopePath,regions);
-                file<<(api.active(object,nullptr)?1:0)<<'\t'<<item.path<<"\tapproved_region="<<(match.presets!=0);
+                file<<(NativeActiveSelf(nativeGO)?1:0)<<'\t'<<item.path<<"\tapproved_region="<<(match.presets!=0);
                 bool questHint=false;
                 for(const char* type:QuestHintTypes)if(Component(object,type)){file<<"\tquest_component="<<type;questHint=true;}
                 if(match.presets || questHint || byTransform.count(transform))
@@ -2165,12 +2249,15 @@ namespace HUD
                         "MonoActionBtn","MonoBaseSkillBtn","MonoTeamButtonContainer","MonoTeamBtn","MonoControlElement","Animator","ContentSizeFitter","HorizontalLayoutGroup","VerticalLayoutGroup","LayoutElement"})
                         if(Component(object,type))file<<type<<',';
                     if(!item.scopePath.empty())file<<"\tscope="<<item.scopePath;
-                    V3 local{},scale{};api.local(item.transform,&local,nullptr);api.scale(item.transform,&scale,nullptr);
-                    file<<"\tlocal="<<local.x<<','<<local.y<<','<<local.z<<"\tscale="<<scale.x<<','<<scale.y<<','<<scale.z;
-                    if(Component(object,"RectTransform"))
+                    if(managedT)
                     {
-                        V2 anchored{};Rect rect{};api.position(item.transform,&anchored,nullptr);api.rect(item.transform,&rect,nullptr);
-                        file<<"\tanchored="<<anchored.x<<','<<anchored.y<<"\trect="<<rect.x<<','<<rect.y<<','<<rect.width<<','<<rect.height;
+                        V3 local{},scale{};api.local(managedT,&local,nullptr);api.scale(managedT,&scale,nullptr);
+                        file<<"\tlocal="<<local.x<<','<<local.y<<','<<local.z<<"\tscale="<<scale.x<<','<<scale.y<<','<<scale.z;
+                        if(HasRect(object))
+                        {
+                            V2 anchored{};Rect rect{};api.position(managedT,&anchored,nullptr);api.rect(managedT,&rect,nullptr);
+                            file<<"\tanchored="<<anchored.x<<','<<anchored.y<<"\trect="<<rect.x<<','<<rect.y<<','<<rect.width<<','<<rect.height;
+                        }
                     }
                     if(const auto it=byTransform.find(transform);it!=byTransform.end())
                     {
@@ -2184,8 +2271,18 @@ namespace HUD
                     }
                 }
                 file<<'\n';
-                const int children=api.count(item.transform,nullptr);if(item.depth>=48 || children<0 || children>4096)continue;
-                for(int i=children-1;i>=0;--i){auto* child=api.child(item.transform,i,nullptr);if(child){const auto name=Name(child);work.push_back({child,item.path+"/"+name,item.scopePath.empty()?std::string{}:item.scopePath+"/"+name,item.depth+1});}}
+                const int children=NativeChildCount(item.nativeTransform);if(item.depth>=48 || children<0 || children>4096)continue;
+                for(int i=children-1;i>=0;--i)
+                {
+                    if(void* child=NativeChild(item.nativeTransform,i))
+                    {
+                        const auto name=NativeTransformName(child);
+                        std::string nextPath=item.path+"/";nextPath.append(name.data(),name.size());
+                        std::string nextScope;
+                        if(!item.scopePath.empty()){nextScope=item.scopePath+"/";nextScope.append(name.data(),name.size());}
+                        work.push_back({child,std::move(nextPath),std::move(nextScope),item.depth+1});
+                    }
+                }
             }
             if(!work.empty())file<<"# truncated: UI tree exceeded the export limit.\n";
         }
@@ -2235,25 +2332,29 @@ namespace HUD
             std::vector<VisualEvent> events;
             DrainVisualEvents(events);
             RememberCreatedTraces(events);
+            std::vector<ReparentNotice> reparents;
+            if(!pendingReparents.empty())reparents.swap(pendingReparents);
+            std::vector<int> releasedHidden;
+            if(!releasedHiddenIds.empty())releasedHidden.swap(releasedHiddenIds);
             if(command&1)restoreToggled=!restoreToggled;
             const bool nextRestored=restoreToggled || holdRestoreDown.load(std::memory_order_acquire);
             const bool restoreChanged=nextRestored!=restored;
             const bool retiredSource=std::exchange(checkSourcesAfterFilter,false) && events.empty() &&
                 std::any_of(regions.begin(),regions.end(),ExpiredRegion);
             const bool scopedLayoutChange=std::exchange(scopedLayoutsChanged,false) || retiredSource;
-            if(next==settings && !captured && !command && !restoreChanged && !scopedLayoutChange && pendingStructuralNodes.empty() && events.empty())return;
+            if(next==settings && !captured && !command && !restoreChanged && !scopedLayoutChange &&
+                pendingStructuralNodes.empty() && reparents.empty() && releasedHidden.empty() && events.empty())return;
             restored=nextRestored;
             const auto previous=settings;settings=next;
             const bool uiChanged=!previous || !SameUi(*previous,*settings);
-            if(!uiChanged && !captured && !command && !restoreChanged && !scopedLayoutChange && pendingStructuralNodes.empty() && events.empty())return;
+            if(!uiChanged && !captured && !command && !restoreChanged && !scopedLayoutChange &&
+                pendingStructuralNodes.empty() && reparents.empty() && releasedHidden.empty() && events.empty())return;
             visibilityDirty.clear();layoutDirty.clear();added.clear();
             bool force=!previous || captured!=0 || restoreChanged;
             const auto oldMask=effectiveMask;
             if(uiChanged)
             {
                 effectiveMask=HiddenMask(*settings);
-                // A dormant region can acquire rows without our observing them.
-                // Revisit its known root once when the user enables its feature.
                 if(previous)
                 {
                     const auto resumed=SourceInterests(*settings)&~SourceInterests(*previous);
@@ -2273,7 +2374,7 @@ namespace HUD
             if(captured && !DiscoverRoot(captured,replaced))return;
             if(!Demand() && !(command&2))
             {
-                if(uiChanged || restoreChanged){RestoreAll();combat={};}
+                if(uiChanged || restoreChanged)RestoreAll();
                 return;
             }
             if(!captured && !DiscoverRoot(0,replaced))return;force=force || replaced;
@@ -2287,6 +2388,8 @@ namespace HUD
             if(startTrackingKeyHints){InvalidateCoverage(TeamHudPath);InvalidateCoverage(SkillHudPath);}
             if(uiChanged)
             {
+                allBindingsLoaded=false;
+                hiddenEffectsScanned.clear();
                 for(auto it=partialRegions.begin();it!=partialRegions.end();)
                 {
                     const auto match=Classify(*it,regions);
@@ -2302,23 +2405,31 @@ namespace HUD
                 }
             }
             if(LayoutDemand() && api.canvasRegistry && api.clipRegistry)SeedMaskOwnership();
-            if(force || uiChanged || scopedLayoutChange || !events.empty())LoadRegions();
-            if(replaced || uiChanged || (command&2) || combat.hierarchyChanged || !combat.createdUnits.empty() || !combat.reportedKeys.empty() || !combat.moved.empty())
-                BindCombat(replaced || uiChanged || (command&2));
-            if(force || uiChanged || scopedLayoutChange || regionCount!=regions.size())
-            {
-                combat.visibleAreas.clear();
-                for(const auto& [area,path]:combat.areas)
-                    if(SubtreeHasVisibilityTarget(path))combat.visibleAreas.insert(area);
-            }
+            if(force || uiChanged || scopedLayoutChange || (!allBindingsLoaded && !events.empty()))LoadRegions();
+            if(force || uiChanged || scopedLayoutChange || removedRegions || regionCount!=regions.size())RefreshVisibilityRoots();
             std::unordered_map<int,std::string> scanned;
             if(force || uiChanged || scopedLayoutChange || removedRegions || regionCount!=regions.size())EnsureRegions(scanned);
-            const bool visualsChanged=DiscoverVisuals(events,scanned);
+            const bool visualsChanged=DiscoverVisuals(events,scanned,reparents);
             DiscoverPendingStructure();
+            for(int id:releasedHidden)if(records.count(id))added.insert(id);
             if(!force && !uiChanged && !scopedLayoutChange && !visualsChanged && !removedRegions && added.empty() && regionCount==regions.size())return;
             if(!force && !uiChanged && !restored && !scopedLayoutChange && !LayoutDemand())
             {
                 UpdateHiddenDrawings(added);
+                return;
+            }
+            const bool onlyKnownUnitDrawings=!force && !uiChanged && !restored && !scopedLayoutChange && !visualsChanged && !removedRegions &&
+                regionCount==regions.size() && !added.empty() &&
+                std::all_of(added.begin(),added.end(),[&](int id){
+                    const auto it=records.find(id);
+                    return it!=records.end() && !it->second.layoutRoot && !it->second.layoutOnly &&
+                        it->second.scopePath.empty() && (!settings->alignRightButtons || !it->second.match.topRight) &&
+                        layoutPaths.count(it->second.match.unit)!=0;
+                });
+            if(onlyKnownUnitDrawings)
+            {
+                UpdateHiddenDrawings(added);
+                RefreshMasks();
                 return;
             }
             PruneLayoutCache();
@@ -2365,81 +2476,70 @@ namespace HUD
                     (preset!=UI::QuestTracking && !(watchedPresets.load(std::memory_order_acquire)&(uint32_t{1}<<preset)))))return false;
             const DWORD thread=uiThread.load();return !thread || thread==GetCurrentThreadId();
         }
-        bool AcceptVisualSource(void* source,bool gameObject,bool subtree,bool playback,bool& checkSources,bool& drawingsOnly)
+        bool IsOnMapPage(void* nativeT)
+        {
+            if(!nativeT || !pagesNativeTransform)return false;
+            for(void* t=nativeT;t && t!=canvasNativeTransform;t=NativeParent(t))
+            {
+                if(t==mainNativeTransform || t==pagesNativeTransform)return false;
+                if(NativeParent(t)==pagesNativeTransform)return NativeTransformName(t)=="InLevelMapPage";
+            }
+            return false;
+        }
+        bool AcceptVisualSource(void* source,bool gameObject)
         {
             // Awake can establish new scopes at render.
-            if(!mainTransform || pendingPage.load(std::memory_order_acquire))return true;
-            auto* owner=gameObject?source:api.owner(source,nullptr);
-            auto* target=owner?api.transform(owner,nullptr):nullptr;
-            const auto admit=[&](CombatRoute route,void* anchor){
-                if(route==CombatRoute::HintOrFallback)return true;
-                checkSources=false;
-                if(!combat.visibleAreas.count(anchor))return false;
-                const auto preset=combat.areas.at(anchor)==SkillHudPath?UI::SkillControls:UI::Team;
-                if(!(effectiveMask&(uint32_t{1}<<preset)))
-                {
-                    // A custom selector can match a single sibling and pooled nodes can be renamed.
-                    const auto path=Path(target,mainTransform);
-                    if(Forbidden(path) || !SubtreeHasVisibilityTarget(path))return false;
-                }
-                // A hidden area admits its concrete drawings. Mounting an effect does
-                // not make its transforms new layout units, key hints or quest owners.
-                drawingsOnly=subtree;
-                return true;
-            };
-            if(const auto found=combat.routes.find(target);found!=combat.routes.end() && !ReparentScope::Affects(target))
-            {
-                auto* anchor=found->second.chain.back();
-                const auto route=CombatRouteAt(anchor);
-                // Mount/assignment is a reuse signal even when the pool bypasses SetParent.
-                if((playback || !subtree) && route!=CombatRoute::None && Id(target)==found->second.id)
-                    return admit(route,anchor);
-                ForgetCombatRoute(target);
-            }
-            VisualChain ancestors;
-            auto* t=target;
+            if(!mainNativeTransform || pendingPage.load(std::memory_order_acquire))return true;
+            void* target=NativeTransformFromManaged(source,gameObject);
+            if(!target)return false;
+            const bool hasDirect=!directHudNativeRoots.empty();
+            const bool hasExternal=!externalHudNativeRoots.empty();
+            const bool hasActive=!activeHudNativeRoots.empty();
+            void* immediateParent=NativeParent(target);
+            if(!hasExternal && immediateParent && nonHudParentCache.Contains(immediateParent))return false;
+            std::array<void*,49> ancestors;
+            void* t=target;
             bool knownRegion=false;
-            for(size_t depth=0;t && depth<ancestors.size();++depth,t=api.parent(t,nullptr))
+            for(size_t depth=0;t && depth<ancestors.size();++depth,t=NativeParent(t))
             {
                 ancestors[depth]=t;
-                const auto route=CombatRouteAt(t);
-                if(route!=CombatRoute::None)
-                {
-                    if(ReparentScope::active)ReparentScope::active->deferred.emplace_back(target,Id(target));
-                    else RememberCombatRoute(ancestors,depth);
-                    return admit(route,t);
-                }
-                if(externalHudRoots.count(t))return true;
-                knownRegion=knownRegion || activeHudRoots.count(t);
-                if(t==mainTransform)
+                if(hasDirect && directHudNativeRoots.count(t))return false;
+                if(hasExternal && externalHudNativeRoots.count(t))return true;
+                if(hasActive && !knownRegion)knownRegion=activeHudNativeRoots.count(t)!=0;
+                if(t==mainNativeTransform)
                 {
                     if(knownRegion)return true;
-                    const auto path=Path(target,mainTransform);
+                    const auto path=NativePath(target,mainNativeTransform);
                     if(Forbidden(path))return false;
                     for(const auto& region:regions)if(Within(path,region.path) && RegionNeeded(region))
                     {
                         const auto suffix=path.begin()+region.path.size();
                         const auto levels=static_cast<size_t>(std::count(suffix,path.end(),'/'));
-                        if(levels<=depth)activeHudRoots.insert(ancestors[levels]);
+                        if(levels<=depth)activeHudNativeRoots.insert(ancestors[levels]);
                         return true;
                     }
-                    // Serialized HUD slots can be populated after Awake. Let the
-                    // normal binding resolver inspect events under those exact owners.
+                    // Serialized HUD slots can be populated after Awake.
                     if(api.resolve(pageId,nullptr)!=pageToken)return false;
                     for(size_t i=0;i<Bindings().size();++i)
                     {
                         const auto& binding=Bindings()[i];
                         auto* value=BindingValue(pageToken,i);
                         if(!value)continue;
-                        auto* go=binding.gameObject?value:api.owner(value,nullptr);
-                        auto* anchor=go?api.transform(go,nullptr):nullptr;
-                        if(anchor && binding.child)anchor=Relative(anchor,binding.child);
+                        void* anchor=NativeTransformFromManaged(value,binding.gameObject);
+                        if(anchor && binding.child)
+                        {
+                            auto* rel=Relative(api.resolve(NativeId(anchor),nullptr),binding.child);
+                            anchor=NativePtr(rel);
+                        }
                         if(anchor && std::find(ancestors.begin(),ancestors.begin()+depth,anchor)!=ancestors.begin()+depth)return true;
                     }
                     return false;
                 }
-                if(t==pagesTransform || t==canvasTransformToken)break;
+                if(t==pagesNativeTransform || t==canvasNativeTransform)break;
             }
+            if(!hasExternal && immediateParent && immediateParent!=mainNativeTransform &&
+                immediateParent!=pagesNativeTransform && immediateParent!=canvasNativeTransform)
+                nonHudParentCache.Insert(immediateParent);
             return false;
         }
         void RegisterQuestPrefab(void* object);
@@ -2448,18 +2548,21 @@ namespace HUD
             if(!component || !CanQueueVisual(preset))return false;
             bool queued=false;
             try{Guard([&]{
-                bool checkSources=true,drawingsOnly=false;
-                const bool accepted=preset!=UI::PresetCount || AcceptVisualSource(component,gameObject,subtree,playback,checkSources,drawingsOnly);
-                if(newInstance && checkSources && (watchedPresets.load(std::memory_order_relaxed)&QuestTrackingMask))
-                    RegisterQuestPrefab(gameObject?component:api.owner(component,nullptr));
+                const bool accepted=preset!=UI::PresetCount || AcceptVisualSource(component,gameObject);
+                if(newInstance && !gameObject && (watchedPresets.load(std::memory_order_relaxed)&QuestTrackingMask))
+                {
+                    void* nativeGO=NativeOwner(NativePtr(component));
+                    void* nativeT=NativeTransformOf(nativeGO);
+                    if(nativeT && !IsOnMapPage(nativeT))
+                        if(auto* go=api.resolve(NativeId(nativeGO),nullptr))RegisterQuestPrefab(go);
+                }
                 if(!accepted)
-                {checkSourcesAfterFilter|=checkSources;return;}
+                {if(hasSourceRegions && !checkSourcesAfterFilter)checkSourcesAfterFilter=true;return;}
                 const int id=Id(component);if(!id)return;
                 std::lock_guard<std::mutex> lock(visualMutex);
                 const int rowId=Id(row);
                 if(row && !rowId)return;
-                const VisualEvent event{id,component,preset,type,subtree,gameObject,playback,rowId,row,drawingsOnly};
-                // Distinct sources or scan modes must survive until discovery.
+                const VisualEvent event{id,component,preset,type,subtree,gameObject,playback,rowId,row,false};
                 auto [it,inserted]=visualEvents.insert(event);
                 if(inserted)
                 {
@@ -2481,8 +2584,6 @@ namespace HUD
                 if(!HasRect(object))return;
                 for(const char* type:QuestHintTypes)if(auto* marker=Component(object,type))
                 {
-                    // The factory can return before SetParent. Registration validates
-                    // the final HUD or canvas scope on the next render.
                     QueueVisual(marker,UI::QuestTracking,type,true);
                     return;
                 }
@@ -2490,25 +2591,24 @@ namespace HUD
         }
         void* MountedEffect(void* effect)
         {return effect?ReadField<void*>(effect,0x20):nullptr;}
-        bool QueueEffectInstance(void* effect,bool playback=false,void* previous=nullptr)
+        bool QueueEffectInstance(void* effect,bool playback=false)
         {
             if(!effect || !CanQueueVisual(UI::PresetCount))return false;
             bool queued=false;
             Guard([&]{
-                // Both effect owners store the mounted GameObject at 0x20 in both 7.2 builds.
                 auto* instance=MountedEffect(effect);
-                if(instance){QueueVisual(instance,UI::PresetCount,nullptr,true,true,playback,nullptr,!playback && instance!=previous);queued=true;}
+                if(instance){QueueVisual(instance,UI::PresetCount,nullptr,true,true,playback,nullptr,false);queued=true;}
             });
             return queued;
         }
         void __fastcall OnEffectEnable(void* effect,void* method)
-        {auto* previous=MountedEffect(effect);originalEffectEnable(effect,method);if(!QueueEffectInstance(effect,false,previous))QueueVisual(effect,UI::PresetCount,nullptr,true);}
+        {originalEffectEnable(effect,method);if(!QueueEffectInstance(effect,false))QueueVisual(effect,UI::PresetCount,nullptr,true);}
         void __fastcall OnEffectSetObject(void* effect,void* prefab,void* method)
-        {auto* previous=MountedEffect(effect);originalEffectSetObject(effect,prefab,method);QueueEffectInstance(effect,false,previous);}
+        {originalEffectSetObject(effect,prefab,method);QueueEffectInstance(effect,false);}
         void __fastcall OnEffectPlay(void* effect,bool includeChildren,void* method)
         {originalEffectPlay(effect,includeChildren,method);QueueEffectInstance(effect,true);}
         void __fastcall OnFeatureEffectMount(void* effect,void* method)
-        {auto* previous=MountedEffect(effect);originalFeatureEffectMount(effect,method);QueueEffectInstance(effect,false,previous);}
+        {originalFeatureEffectMount(effect,method);QueueEffectInstance(effect,false);}
         void __fastcall OnQuestEnable(void* quest,void* method)
         {originalQuestEnable(quest,method);QueueVisual(quest,UI::QuestTracking,"MonoQuestHintText",true);}
         void RegisterQuestSlot(void* owner,size_t field)
@@ -2521,15 +2621,9 @@ namespace HUD
             });
         }
         void __fastcall OnQuestOwnerReady(void* owner,void* method)
-        {
-            originalQuestOwnerReady(owner,method);
-            RegisterQuestSlot(owner,questOwnerField);
-        }
+        {originalQuestOwnerReady(owner,method);RegisterQuestSlot(owner,questOwnerField);}
         void __fastcall OnQuestContextInit(void* owner,void* object,void* method)
-        {
-            originalQuestContextInit(owner,object,method);
-            RegisterQuestSlot(owner,questContextField);
-        }
+        {originalQuestContextInit(owner,object,method);RegisterQuestSlot(owner,questContextField);}
         void QueueInteractionOption(void* panel,void* row)
         {
             if(!panel || !CanQueueVisual(UI::Interaction))return;
@@ -2552,10 +2646,8 @@ namespace HUD
             Guard([&]{
                 if(trackPanel && !KnownRegionSource(Id(panel),panel,UI::Interaction))QueueVisual(panel,UI::Interaction,"MonoInteePanel",true);
                 if(!watchVisuals.load(std::memory_order_acquire))return;
-                // MonoInteePanel owns the current-option and switch-key
-                // instances. They can be cloned or reparented after row setup.
                 for(size_t offset:{size_t{0x50},size_t{0x68}})
-                    QueueVisual(*reinterpret_cast<void**>(static_cast<unsigned char*>(panel)+offset),UI::PresetCount,nullptr,true);
+                    QueueVisual(ReadField<void*>(panel,offset),UI::PresetCount,nullptr,true);
             });
         }
         void __fastcall OnInteeKeyRefresh(void* panel,void* method)
@@ -2564,11 +2656,97 @@ namespace HUD
         {originalInteeSwitchKeyRefresh(panel,method);QueueInteeKeys(panel);}
         void* __fastcall OnPrefabInstance(void* plugin,int index,void* parent,void* mount,void* method)
         {auto* result=originalPrefabInstance(plugin,index,parent,mount,method);QueueVisual(result,UI::PresetCount,nullptr,true,false,false,nullptr,true);return result;}
+
+        // Event-driven visibility hooks: zero steady-state per-frame polling.
+        void __fastcall OnCRSetColor(void* nativeCR,const Color* color)
+        {
+            if(!hasHiddenCanvases.load(std::memory_order_acquire) || !hiddenCanvasBloom.MayContain(nativeCR) ||
+                !color || uiThread.load(std::memory_order_relaxed)!=GetCurrentThreadId())
+            {
+                originalCRSetColor(nativeCR,color);
+                return;
+            }
+            auto it=hiddenCanvases.find(nativeCR);
+            if(it==hiddenCanvases.end())
+            {
+                originalCRSetColor(nativeCR,color);
+                return;
+            }
+            if(NativeId(nativeCR)!=it->second.id)
+            {
+                if(!applying)
+                {
+                    auto entry=std::move(it->second);
+                    hiddenCanvases.erase(it);
+                    ReleaseCanvasEntry(nativeCR,std::move(entry),false);
+                }
+                originalCRSetColor(nativeCR,color);
+                return;
+            }
+            if(std::isfinite(color->a))
+            {
+                it->second.savedAlpha=color->a;
+                it->second.modified=true;
+            }
+            Color masked=*color;
+            masked.a=0.f;
+            originalCRSetColor(nativeCR,&masked);
+        }
+        void __fastcall OnCRClear(void* nativeCR)
+        {
+            originalCRClear(nativeCR);
+            if(!hasHiddenCanvases.load(std::memory_order_acquire) || !hiddenCanvasBloom.MayContain(nativeCR) ||
+                uiThread.load(std::memory_order_relaxed)!=GetCurrentThreadId())
+                return;
+            auto it=hiddenCanvases.find(nativeCR);
+            if(it==hiddenCanvases.end())return;
+            if(NativeId(nativeCR)!=it->second.id)
+            {
+                if(!applying)
+                {
+                    auto entry=std::move(it->second);
+                    hiddenCanvases.erase(it);
+                    ReleaseCanvasEntry(nativeCR,std::move(entry),false);
+                }
+                return;
+            }
+            it->second.savedAlpha=1.f;
+            it->second.modified=true;
+            const Color masked{1.f,1.f,1.f,0.f};
+            originalCRSetColor(nativeCR,&masked);
+        }
+        void __fastcall OnRendererUpdate(void* nativeRenderer)
+        {
+            if(!hasHiddenRenderers.load(std::memory_order_acquire) || !hiddenRendererBloom.MayContain(nativeRenderer) ||
+                uiThread.load(std::memory_order_relaxed)!=GetCurrentThreadId())
+            {
+                originalRendererUpdate(nativeRenderer);
+                return;
+            }
+            auto it=hiddenRenderers.find(nativeRenderer);
+            if(it==hiddenRenderers.end())
+            {
+                originalRendererUpdate(nativeRenderer);
+                return;
+            }
+            if(NativeId(nativeRenderer)!=it->second.id)
+            {
+                if(!applying)
+                {
+                    auto entry=std::move(it->second);
+                    hiddenRenderers.erase(it);
+                    ReleaseRendererEntry(nativeRenderer,std::move(entry),false);
+                }
+                originalRendererUpdate(nativeRenderer);
+                return;
+            }
+            SuppressNativeRenderer(nativeRenderer);
+        }
         void __fastcall OnRender(void* method)
         {
             originalRender(method);if(!ready.load(std::memory_order_acquire) || applying)return;
             DWORD empty=0;uiThread.compare_exchange_strong(empty,GetCurrentThreadId());if(uiThread.load()!=GetCurrentThreadId())return;
-            applying=true;bool ok=false;try{ok=Guard([]{ClearFrame();Update();MaintainLayouts();MaintainVisibility();});}catch(...){}
+            applying=true;bool ok=false;try{ok=Guard([]{ClearFrame();Update();MaintainLayouts();});}catch(...){}
             if(!ok){faulted.store(true);ready.store(false);try{RestoreAll();}catch(...){}}
             applying=false;
         }
@@ -2584,7 +2762,7 @@ namespace HUD
             static void __fastcall Invoke(void* mask,void* method)
             {
                 if constexpr(Notice==MaskNotice::Disable)
-                    if(mask && WatchingMaskLifecycle())Guard([&]{ForgetMask(Id(mask),mask);});
+                    if(mask && WatchingMaskLifecycle() && !maskOwnership.masks.empty())Guard([&]{ForgetMask(Id(mask),mask);});
                 original(mask,method);
                 if constexpr(Notice!=MaskNotice::Disable)
                 {
@@ -2596,6 +2774,7 @@ namespace HUD
                             const int id=Id(mask);
                             const auto it=maskOwnership.masks.find(id);
                             if(it!=maskOwnership.masks.end() && it->second.token==mask)maskOwnership.pending.insert(id);
+                            else TrackMask(mask,Rectangular);
                         }
                     });
                 }
@@ -2603,90 +2782,91 @@ namespace HUD
             static Hook Bind(void* address)
             {return {address,reinterpret_cast<void*>(&Invoke),reinterpret_cast<void**>(&original)};}
         };
-        using BindSkillKeyFn=void(__fastcall*)(void*,void**,void*,void*);
-        BindSkillKeyFn originalBindSkillKey=nullptr;
-        using TeamPadKeyFn=void*(__fastcall*)(void*,void*);
-        TeamPadKeyFn originalTeamPadKey=nullptr;
-        void ReportCombatKey(void* key)
+        bool __fastcall OnNativeSetParent(void* movedNative,void* newParentNative,int flags)
         {
-            if(!key || !CanQueueVisual(UI::KeyHints) || !uiThread.load())return;
-            Guard([&]{
-                auto* object=api.owner(key,nullptr);
-                auto* t=object?api.transform(object,nullptr):nullptr;
-                const int id=Id(t);
-                if(!id)return;
-                auto found=combat.hints.find(t);
-                if(found!=combat.hints.end() && found->second==id)return;
-                combat.reportedKeys[id]=t;scopedLayoutsChanged=true;
-            });
-        }
-        void __fastcall OnBindSkillKey(void* panel,void** slot,void* parent,void* method)
-        {
-            // MonoActionBtnPanel passes the address of its serialized slot to the lazy factory.
-            auto* previous=slot?*slot:nullptr;
-            originalBindSkillKey(panel,slot,parent,method);
-            if(slot && *slot!=previous)ReportCombatKey(*slot);
-        }
-        void* __fastcall OnTeamPadKey(void* row,void* method)
-        {auto* key=originalTeamPadKey(row,method);ReportCombatKey(key);return key;}
-
-        TeamPadKeyFn originalTeamAcquire=nullptr;
-        AwakeFn originalSkillAwake=nullptr;
-        void ReportCombatUnit(void* component,bool team)
-        {
-            if(!component || !CanQueueVisual(UI::PresetCount) || !uiThread.load())return;
-            Guard([&]{
-                auto* object=api.owner(component,nullptr);
-                auto* t=object?api.transform(object,nullptr):nullptr;
-                if(!t)return;
-                // The pool may return the row before the game sets its final parent and name.
-                combat.createdUnits[Id(t)]={t,team};scopedLayoutsChanged=true;
-            });
-        }
-        void* __fastcall OnTeamAcquire(void* container,void* method)
-        {auto* row=originalTeamAcquire(container,method);ReportCombatUnit(row,true);return row;}
-        void __fastcall OnSkillAwake(void* skill,void* method)
-        {originalSkillAwake(skill,method);ReportCombatUnit(skill,false);}
-        using SetParentFn=void(__fastcall*)(void*,void*,bool);
-        SetParentFn originalSetParent=nullptr;
-        void __fastcall OnSetParent(void* moved,void* parent,bool keepWorld)
-        {
-            bool rebind=false;
-            if(WatchingMaskLifecycle() && maskOwnership.below.count(moved))
-                Guard([&]{rebind=api.parent(moved,nullptr)!=parent;});
-            const bool watch=moved && !applying && uiThread.load(std::memory_order_relaxed)==GetCurrentThreadId();
-            const bool topology=watch && (combat.fallbacks.count(moved) || combat.branches.count(parent) || combat.branches.count(moved) || combat.units.count(moved));
-            const bool keyMove=watch && (combat.hintAncestors.count(moved) || combat.hintMembers.count(moved) || combat.hintMembers.count(parent));
-            const bool watchRoutes=moved && uiThread.load(std::memory_order_relaxed)==GetCurrentThreadId();
-            const bool routed=watchRoutes && combat.routedBelow.count(moved);
-            const bool parentChanged=(topology || keyMove || routed) && api.parent(moved,nullptr)!=parent;
-            const bool changed=parentChanged && (topology || keyMove);
-            if(watchRoutes && !combat.areas.empty())
+            const bool onUi=movedNative && !applying && ready.load(std::memory_order_acquire) &&
+                uiThread.load(std::memory_order_relaxed)==GetCurrentThreadId();
+            bool parentChanged=false,rebindMasks=false,releaseHidden=false;
+            if(onUi)
             {
-                // Native enable/play can run on either side of the actual move. Read the live
-                // hierarchy inside the call, then bind those reports to its final state.
-                RouteSources deferred;
-                {ReparentScope scope(moved,deferred);originalSetParent(moved,parent,keepWorld);}
-                if((parentChanged || !routed) && combat.routedBelow.count(moved))RebindCombatRoutes(TakeCombatRoutes(moved));
-                RebindCombatRoutes(deferred);
+                Guard([&]{
+                    parentChanged=NativeParent(movedNative)!=newParentNative;
+                    if(!parentChanged)return;
+                    rebindMasks=maskOwnership.seeded && maskBelowBloom.MayContain(movedNative) &&
+                        maskOwnership.below.count(movedNative)!=0;
+                    releaseHidden=hiddenBelowBloom.MayContain(movedNative) &&
+                        ((hasHiddenCanvases.load(std::memory_order_relaxed) && hiddenCanvasBelow.count(movedNative)!=0) ||
+                        (hasHiddenRenderers.load(std::memory_order_relaxed) && hiddenRendererBelow.count(movedNative)!=0));
+                });
             }
-            else originalSetParent(moved,parent,keepWorld);
-            if(changed)
-            {
-                combat.detached=true;
-                if(combat.fallbacks.count(moved) || combat.branches.count(moved) || (combat.branches.count(parent) && !combat.slotParents.count(parent)) ||
-                    (combat.slotParents.count(parent) && !combat.slotParents.at(parent) && Name(moved)=="GrpSkill"))
-                    combat.hierarchyChanged=true;
-                combat.moved[Id(moved)]=moved;scopedLayoutsChanged=true;
-            }
-            if(!rebind)return;
-            // Moving a group within one canvas need not re-enable its masks.
-            // Only masks indexed beneath the moved transform require rebinding.
+            const bool result=originalSetParent(movedNative,newParentNative,flags);
+            if(!onUi || !parentChanged)return result;
             Guard([&]{
-                auto group=maskOwnership.below.find(moved);
-                if(group!=maskOwnership.below.end())
-                    maskOwnership.pending.insert(group->second.begin(),group->second.end());
+                if(newParentNative && !nonHudParentCache.Contains(newParentNative))
+                    nonHudParentCache.Clear();
+                if(rebindMasks)
+                {
+                    auto group=maskOwnership.below.find(movedNative);
+                    if(group!=maskOwnership.below.end())
+                        maskOwnership.pending.insert(group->second.begin(),group->second.end());
+                }
+                bool queueReparent=false;
+                if(releaseHidden)
+                {
+                    nonVisParentCache.Clear();
+                    hiddenEffectsScanned.clear();
+                    // Immediately restore pooled drawings leaving a hidden branch.
+                    if(auto group=hiddenCanvasBelow.find(movedNative);group!=hiddenCanvasBelow.end())
+                    {
+                        std::vector<void*> affected(group->second.begin(),group->second.end());
+                        for(void* nativeComp:affected)
+                        {
+                            auto it=hiddenCanvases.find(nativeComp);
+                            if(it==hiddenCanvases.end())continue;
+                            auto entry=std::move(it->second);
+                            hiddenCanvases.erase(it);
+                            if(releasedHiddenIds.size()<RecordLimit)releasedHiddenIds.push_back(entry.id);
+                            ReleaseCanvasEntry(nativeComp,std::move(entry),true);
+                        }
+                    }
+                    if(auto group=hiddenRendererBelow.find(movedNative);group!=hiddenRendererBelow.end())
+                    {
+                        std::vector<void*> affected(group->second.begin(),group->second.end());
+                        for(void* nativeComp:affected)
+                        {
+                            auto it=hiddenRenderers.find(nativeComp);
+                            if(it==hiddenRenderers.end())continue;
+                            auto entry=std::move(it->second);
+                            hiddenRenderers.erase(it);
+                            if(releasedHiddenIds.size()<RecordLimit)releasedHiddenIds.push_back(entry.id);
+                            ReleaseRendererEntry(nativeComp,std::move(entry),true);
+                        }
+                    }
+                    queueReparent=newParentNative!=nullptr && watchVisuals.load(std::memory_order_acquire);
+                }
+                else if(newParentNative && !visibilityNativeRoots.empty() && watchVisuals.load(std::memory_order_acquire) &&
+                    !nonVisParentCache.Contains(newParentNative))
+                {
+                    for(void* t=newParentNative;t;t=NativeParent(t))
+                    {
+                        if(visRootBloom.MayContain(t) && visibilityNativeRoots.count(t)){queueReparent=true;break;}
+                        if(t==mainNativeTransform || t==pagesNativeTransform || t==canvasNativeTransform)break;
+                    }
+                    if(queueReparent)
+                    {
+                        nonVisParentCache.Clear();
+                        hiddenEffectsScanned.erase(newParentNative);
+                    }
+                    else if(newParentNative!=mainNativeTransform && newParentNative!=pagesNativeTransform &&
+                        newParentNative!=canvasNativeTransform)
+                    {
+                        nonVisParentCache.Insert(newParentNative);
+                    }
+                }
+                if(queueReparent && pendingReparents.size()<NodeLimit)
+                    pendingReparents.push_back({NativeId(movedNative),movedNative});
             });
+            return result;
         }
         bool Initialize(const Native::Profile& profile,uintptr_t base)
         {
@@ -2701,15 +2881,13 @@ namespace HUD
 #define LOAD(field,method) api.field=reinterpret_cast<decltype(api.field)>(address(profile.method))
             questOwnerField=profile.questOwnerField;questContextField=profile.questContextField;
             LOAD(componentOfType,ComponentOfType);LOAD(typeFromName,TypeFromName);LOAD(drawingComponentsInChildren,DrawingComponentsInChildren);
-            LOAD(canvasRegistry,CanvasRegistry);LOAD(clipRegistry,ClipRegistry);
-            LOAD(stringNew,StringNew);LOAD(find,FindObject);LOAD(transform,ObjectTransform);LOAD(owner,ComponentObject);LOAD(parent,Parent);LOAD(name,Name);
-            LOAD(id,InstanceId);LOAD(resolve,FromId);LOAD(count,ChildCount);LOAD(component,ComponentByName);LOAD(childPath,FindTransform);LOAD(child,Child);LOAD(active,ActiveSelf);
-            LOAD(rendererEnabled,ReadRendererEnabled);LOAD(setRendererEnabled,SetRendererEnabled);LOAD(scale,ReadScale);LOAD(local,ReadLocalPosition);LOAD(setScale,SetScale);
+            LOAD(canvasRegistry,CanvasRegistry);LOAD(clipRegistry,ClipRegistry);LOAD(gameObjectIsActive,GameObjectIsActive);
+            LOAD(stringNew,StringNew);LOAD(find,FindObject);LOAD(resolve,FromId);LOAD(component,ComponentByName);LOAD(childPath,FindTransform);
+            LOAD(scale,ReadScale);LOAD(local,ReadLocalPosition);LOAD(setScale,SetScale);
             LOAD(position,ReadPosition);LOAD(setPosition,SetPosition);LOAD(rect,ReadRect);LOAD(rotation,ReadRotation);
             LOAD(maskDirty,MaskSetParamsDirty);LOAD(maskRebuild,MaskRebuild);
-            LOAD(rectClip,RectMaskPerformClipping);LOAD(mountedPrefab,MountedPrefab);
+            LOAD(rectClip,RectMaskPerformClipping);
 #undef LOAD
-            api.color=reinterpret_cast<ColorGet>(address(profile.ReadCanvasColor));api.setAlpha=reinterpret_cast<FloatSet>(address(profile.SetCanvasAlpha));
             api.setLocal=reinterpret_cast<V3Set>(address(profile.SetLocalPosition));auto* target=address(profile.WillRender);auto* awake=address(profile.MainAwake);
             const Hook hooks[]={
                 MaskLifecycle<false,MaskNotice::Enable>::Bind(address(profile.SmoothEnable)),
@@ -2720,11 +2898,10 @@ namespace HUD
                 MaskLifecycle<true,MaskNotice::Disable>::Bind(address(profile.RectDisable)),
                 MaskLifecycle<true,MaskNotice::Parent>::Bind(address(profile.RectParent)),
                 MaskLifecycle<true,MaskNotice::Canvas>::Bind(address(profile.RectCanvas)),
-                {address(profile.TeamAcquire),reinterpret_cast<void*>(&OnTeamAcquire),reinterpret_cast<void**>(&originalTeamAcquire)},
-                {address(profile.SkillAwake),reinterpret_cast<void*>(&OnSkillAwake),reinterpret_cast<void**>(&originalSkillAwake)},
-                {address(profile.BindSkillKey),reinterpret_cast<void*>(&OnBindSkillKey),reinterpret_cast<void**>(&originalBindSkillKey)},
-                {address(profile.TeamPadKey),reinterpret_cast<void*>(&OnTeamPadKey),reinterpret_cast<void**>(&originalTeamPadKey)},
-                {address(profile.SetTransformParent),reinterpret_cast<void*>(&OnSetParent),reinterpret_cast<void**>(&originalSetParent)},
+                {address(profile.TransformSetParent),reinterpret_cast<void*>(&OnNativeSetParent),reinterpret_cast<void**>(&originalSetParent)},
+                {address(profile.CanvasRendererSetColor),reinterpret_cast<void*>(&OnCRSetColor),reinterpret_cast<void**>(&originalCRSetColor)},
+                {address(profile.CanvasRendererClear),reinterpret_cast<void*>(&OnCRClear),reinterpret_cast<void**>(&originalCRClear)},
+                {address(profile.RendererUpdate),reinterpret_cast<void*>(&OnRendererUpdate),reinterpret_cast<void**>(&originalRendererUpdate)},
                 {target,reinterpret_cast<void*>(&OnRender),reinterpret_cast<void**>(&originalRender)},
                 {awake,reinterpret_cast<void*>(&OnAwake),reinterpret_cast<void**>(&originalAwake)},
                 {address(profile.GraphicEnable),reinterpret_cast<void*>(&OnGraphicEnable),reinterpret_cast<void**>(&originalGraphicEnable)},
