@@ -51,7 +51,22 @@ namespace HUD
         using CRSetColorFn=void(__fastcall*)(void*,const Color*);
         using CRClearFn=void(__fastcall*)(void*);
         using RendererUpdateFn=void(__fastcall*)(void*);
+        struct NativeComponentPair {uint32_t typeIndex;uint32_t pad;void* component;};
+        struct UnityCoreString
+        {
+            const char* heap;
+            union {uint64_t capacity;char inlineBuf[16];};
+            uint64_t size;
+            uint32_t label;
+            uint32_t pad;
+        };
+        static_assert(sizeof(NativeComponentPair)==16);
+        static_assert(sizeof(UnityCoreString)==0x28);
         using GameObjectIsActiveFn=bool(__fastcall*)(void*);
+        using ScriptClassNameFn=void*(__fastcall*)(void*,UnityCoreString*);
+        using UnityFreeFn=void(__fastcall*)(void*,uint32_t);
+        using ClassNameFn=const char*(__fastcall*)(void*);
+        using ClassParentFn=void*(__fastcall*)(void*);
         struct Api
         {
             NamedFn componentOfType=nullptr;
@@ -59,6 +74,10 @@ namespace HUD
             void* (__fastcall* drawingComponentsInChildren)(void*,void*,bool,void*)=nullptr;
             RegistryFn canvasRegistry=nullptr,clipRegistry=nullptr;
             GameObjectIsActiveFn gameObjectIsActive=nullptr;
+            ScriptClassNameFn scriptClassName=nullptr;
+            UnityFreeFn unityFree=nullptr;
+            ClassNameFn className=nullptr;
+            ClassParentFn classParent=nullptr;
             StringFn stringNew=nullptr;
             ObjectFn find=nullptr;
             ResolveFn resolve=nullptr;
@@ -413,9 +432,128 @@ namespace HUD
             }
             return type.reflection;
         }
+        enum ScriptTag : uint32_t
+        {
+            TagNone=0,
+            TagMonoQuestTrace=1u<<0,
+            TagMonoQuestHintText=1u<<1,
+            TagMonoQuestHintActiveController=1u<<2,
+            TagMonoProgressGuideHint=1u<<3,
+            TagMonoProgressGuideListedHint=1u<<4,
+            TagMonoNearbyTrackableQuestHint=1u<<5,
+            TagMonoHandbookQuestGuideHint=1u<<6,
+            TagMonoReturnToQuestBtn=1u<<7,
+            TagMonoControlElement=1u<<8,
+            TagMonoTeamBtn=1u<<9,
+            TagMonoInLevelMainPage=1u<<10,
+            TagMonoInteePanel=1u<<11,
+            TagSimpleText=1u<<12,
+            TagAllQuestHints=0xFFu,
+        };
+        uint32_t monoBehaviourTypeIndex=0;
+        bool monoBehaviourTypeKnown=false;
+        std::unordered_map<void*,uint32_t> monoClassTags;
+        uint32_t ScriptTagForName(std::string_view name)
+        {
+            if(const auto dot=name.rfind('.');dot!=std::string_view::npos)name=name.substr(dot+1);
+            if(name=="MonoQuestTrace")return TagMonoQuestTrace;
+            if(name=="MonoQuestHintText")return TagMonoQuestHintText;
+            if(name=="MonoQuestHintActiveController")return TagMonoQuestHintActiveController;
+            if(name=="MonoProgressGuideHint")return TagMonoProgressGuideHint;
+            if(name=="MonoProgressGuideListedHint")return TagMonoProgressGuideListedHint;
+            if(name=="MonoNearbyTrackableQuestHint")return TagMonoNearbyTrackableQuestHint;
+            if(name=="MonoHandbookQuestGuideHint")return TagMonoHandbookQuestGuideHint;
+            if(name=="MonoReturnToQuestBtn")return TagMonoReturnToQuestBtn;
+            if(name=="MonoControlElement")return TagMonoControlElement;
+            if(name=="MonoTeamBtn")return TagMonoTeamBtn;
+            if(name=="MonoInLevelMainPage")return TagMonoInLevelMainPage;
+            if(name=="MonoInteePanel")return TagMonoInteePanel;
+            if(name=="SimpleText")return TagSimpleText;
+            return TagNone;
+        }
+        bool CanUseNativeScriptLookup() noexcept
+        {return monoBehaviourTypeKnown && (api.scriptClassName || api.className);}
+        void LearnMonoBehaviourType(void* nativeComp)
+        {
+            if(monoBehaviourTypeKnown || !nativeComp || !(api.scriptClassName || api.className))return;
+            void* nativeGO=NativeOwner(nativeComp);
+            if(!nativeGO)return;
+            const auto count=ReadField<int32_t>(nativeGO,Native::Unity72::GameObjectComponentCount);
+            const auto* pairs=ReadField<const NativeComponentPair*>(nativeGO,Native::Unity72::GameObjectComponents);
+            if(!pairs || count<=0 || count>256)return;
+            for(int32_t i=0;i<count;++i)
+                if(pairs[i].component==nativeComp)
+                {
+                    monoBehaviourTypeIndex=pairs[i].typeIndex;
+                    monoBehaviourTypeKnown=true;
+                    return;
+                }
+        }
+        uint32_t ClassifyMonoBehaviour(void* nativeMB,void* klass)
+        {
+            uint32_t tags=TagNone;
+            if(api.className)
+            {
+                void* cur=klass;
+                for(int depth=0;cur && depth<16;++depth)
+                {
+                    if(const char* name=api.className(cur))
+                        tags|=ScriptTagForName({name,::strnlen(name,256)});
+                    cur=api.classParent?api.classParent(cur):nullptr;
+                }
+            }
+            if(api.scriptClassName)
+            {
+                UnityCoreString uStr{};
+                api.scriptClassName(nativeMB,&uStr);
+                const char* ptr=uStr.heap?uStr.heap:uStr.inlineBuf;
+                if(ptr && uStr.size>0 && uStr.size<=256)
+                    tags|=ScriptTagForName({ptr,static_cast<size_t>(uStr.size)});
+                if(uStr.heap && uStr.capacity>0 && api.unityFree)
+                    api.unityFree(const_cast<char*>(uStr.heap),uStr.label);
+            }
+            return tags;
+        }
+        void* FindNativeScriptComponent(void* nativeGO,uint32_t mask,uint32_t* matchedTagOut=nullptr)
+        {
+            if(!nativeGO || !mask || !CanUseNativeScriptLookup())return nullptr;
+            const auto count=ReadField<int32_t>(nativeGO,Native::Unity72::GameObjectComponentCount);
+            const auto* pairs=ReadField<const NativeComponentPair*>(nativeGO,Native::Unity72::GameObjectComponents);
+            if(!pairs || count<=0 || count>256)return nullptr;
+            for(int32_t i=0;i<count;++i)
+            {
+                if(pairs[i].typeIndex!=monoBehaviourTypeIndex)continue;
+                void* nativeComp=pairs[i].component;
+                if(!nativeComp)continue;
+                void* sc=ReadField<void*>(nativeComp,Native::Unity72::MonoBehaviourScriptingClass);
+                void* klass=sc?ReadField<void*>(sc,8):nullptr;
+                if(!klass)continue;
+                uint32_t tags=TagNone;
+                if(const auto it=monoClassTags.find(klass);it!=monoClassTags.end())tags=it->second;
+                else
+                {
+                    tags=ClassifyMonoBehaviour(nativeComp,klass);
+                    if(monoClassTags.size()<4096)monoClassTags.emplace(klass,tags);
+                }
+                if(const uint32_t hit=tags&mask)
+                {
+                    if(matchedTagOut)*matchedTagOut=hit;
+                    return nativeComp;
+                }
+            }
+            return nullptr;
+        }
         void* Component(void* object,const char* type)
         {
             if(!object)return nullptr;
+            if(CanUseNativeScriptLookup())
+            {
+                if(const uint32_t tag=ScriptTagForName(type))
+                {
+                    void* nativeComp=FindNativeScriptComponent(NativePtr(object),tag);
+                    return nativeComp?Resolve(NativeId(nativeComp)):nullptr;
+                }
+            }
             if(api.componentOfType)
                 if(auto* reflected=HudComponentType(type))return api.componentOfType(object,reflected,nullptr);
             auto* text=api.stringNew(type);return text?api.component(object,text,nullptr):nullptr;
@@ -977,8 +1115,10 @@ namespace HUD
             if(!captured && rootId && Resolve(rootId)==rootToken && Resolve(pageId)==pageToken)return true;
             auto* page=captured?Resolve(captured):nullptr;
             void* nativeRoot=page?NativeOwner(NativePtr(page)):NativePtr(Find(UI::MainPagePath));
+            if(page)LearnMonoBehaviourType(NativePtr(page));
             auto* root=nativeRoot?Resolve(NativeId(nativeRoot)):nullptr;
             if(root && (NativeNameView(nativeRoot)!="InLevelMainPage" || !(page=Component(root,"MonoInLevelMainPage"))))return false;
+            if(page)LearnMonoBehaviourType(NativePtr(page));
             const int id=NativeId(nativeRoot);
             if(root!=rootToken || id!=rootId || page!=pageToken)
             {
@@ -1041,6 +1181,7 @@ namespace HUD
             const int source=Id(component);
             if(KnownRegionSource(source,component,preset))return true;
             void* nativeGO=NativeOwner(NativePtr(component));
+            LearnMonoBehaviourType(NativePtr(component));
             auto* object=Resolve(NativeId(nativeGO));
             if(!object || Component(object,type)!=component)return false;
             void* nativeT=NativeTransformOf(nativeGO);if(!nativeT)return false;
@@ -2476,13 +2617,27 @@ namespace HUD
                     (preset!=UI::QuestTracking && !(watchedPresets.load(std::memory_order_acquire)&(uint32_t{1}<<preset)))))return false;
             const DWORD thread=uiThread.load();return !thread || thread==GetCurrentThreadId();
         }
-        bool IsOnMapPage(void* nativeT)
+        bool ShouldSkipQuestPrefabProbe(void* nativeT)
         {
-            if(!nativeT || !pagesNativeTransform)return false;
+            if(!nativeT)return true;
+            void* prev=nullptr,*prev2=nullptr;
             for(void* t=nativeT;t && t!=canvasNativeTransform;t=NativeParent(t))
             {
-                if(t==mainNativeTransform || t==pagesNativeTransform)return false;
-                if(NativeParent(t)==pagesNativeTransform)return NativeTransformName(t)=="InLevelMapPage";
+                if(t==mainNativeTransform)
+                {
+                    if(prev && prev2 && NativeTransformName(prev)=="GrpMainPage")
+                    {
+                        const auto branch=NativeTransformName(prev2);
+                        if(branch=="TeamBtnContainer" || branch=="ActionPanelContainer" || branch=="GrpMainBtn" ||
+                            branch=="MapInfo" || branch=="ChatArea" || branch=="GameInfo" ||
+                            branch=="InteePanel" || branch=="NetworkLatency")
+                            return true;
+                    }
+                    return false;
+                }
+                if(t==pagesNativeTransform)return prev && NativeTransformName(prev)=="InLevelMapPage";
+                prev2=prev;
+                prev=t;
             }
             return false;
         }
@@ -2542,7 +2697,7 @@ namespace HUD
                 nonHudParentCache.Insert(immediateParent);
             return false;
         }
-        void RegisterQuestPrefab(void* object);
+        void RegisterQuestPrefab(void* nativeGO);
         bool QueueVisual(void* component,UI::Preset preset=UI::PresetCount,const char* type=nullptr,bool subtree=false,bool gameObject=false,bool playback=false,void* row=nullptr,bool newInstance=false)
         {
             if(!component || !CanQueueVisual(preset))return false;
@@ -2553,8 +2708,8 @@ namespace HUD
                 {
                     void* nativeGO=NativeOwner(NativePtr(component));
                     void* nativeT=NativeTransformOf(nativeGO);
-                    if(nativeT && !IsOnMapPage(nativeT))
-                        if(auto* go=api.resolve(NativeId(nativeGO),nullptr))RegisterQuestPrefab(go);
+                    if(nativeT && !ShouldSkipQuestPrefabProbe(nativeT))
+                        RegisterQuestPrefab(nativeGO);
                 }
                 if(!accepted)
                 {if(hasSourceRegions && !checkSourcesAfterFilter)checkSourcesAfterFilter=true;return;}
@@ -2577,11 +2732,29 @@ namespace HUD
         {originalGraphicEnable(graphic,method);QueueVisual(graphic);}
         void __fastcall OnGraphicLightActivate(void* graphic,void* method)
         {originalGraphicLightActivate(graphic,method);QueueVisual(graphic);}
-        void RegisterQuestPrefab(void* object)
+        void RegisterQuestPrefab(void* nativeGO)
         {
-            if(!object)return;
+            if(!nativeGO)return;
             Guard([&]{
-                if(!HasRect(object))return;
+                if(CanUseNativeScriptLookup())
+                {
+                    uint32_t hitTag=TagNone;
+                    void* nativeComp=FindNativeScriptComponent(nativeGO,TagAllQuestHints,&hitTag);
+                    if(!nativeComp || !hitTag)return;
+                    auto* object=api.resolve(NativeId(nativeGO),nullptr);
+                    if(!object || !HasRect(object))return;
+                    auto* marker=api.resolve(NativeId(nativeComp),nullptr);
+                    if(!marker)return;
+                    for(size_t i=0;i<std::size(QuestHintTypes);++i)
+                        if(hitTag&(1u<<i))
+                        {
+                            QueueVisual(marker,UI::QuestTracking,QuestHintTypes[i],true);
+                            return;
+                        }
+                    return;
+                }
+                auto* object=api.resolve(NativeId(nativeGO),nullptr);
+                if(!object || !HasRect(object))return;
                 for(const char* type:QuestHintTypes)if(auto* marker=Component(object,type))
                 {
                     QueueVisual(marker,UI::QuestTracking,type,true);
@@ -2802,8 +2975,19 @@ namespace HUD
             const bool result=originalSetParent(movedNative,newParentNative,flags);
             if(!onUi || !parentChanged)return result;
             Guard([&]{
-                if(newParentNative && !nonHudParentCache.Contains(newParentNative))
-                    nonHudParentCache.Clear();
+                if(newParentNative && mainNativeTransform && !nonHudParentCache.Contains(newParentNative))
+                {
+                    bool underHud=false;
+                    const bool hasExternal=!externalHudNativeRoots.empty();
+                    for(void* t=newParentNative;t;t=NativeParent(t))
+                    {
+                        if(t==mainNativeTransform || (hasExternal && externalHudNativeRoots.count(t))){underHud=true;break;}
+                        if(t==pagesNativeTransform || t==canvasNativeTransform)break;
+                    }
+                    if(underHud)nonHudParentCache.Clear();
+                    else if(newParentNative!=pagesNativeTransform && newParentNative!=canvasNativeTransform)
+                        nonHudParentCache.Insert(newParentNative);
+                }
                 if(rebindMasks)
                 {
                     auto group=maskOwnership.below.find(movedNative);
@@ -2882,6 +3066,8 @@ namespace HUD
             questOwnerField=profile.questOwnerField;questContextField=profile.questContextField;
             LOAD(componentOfType,ComponentOfType);LOAD(typeFromName,TypeFromName);LOAD(drawingComponentsInChildren,DrawingComponentsInChildren);
             LOAD(canvasRegistry,CanvasRegistry);LOAD(clipRegistry,ClipRegistry);LOAD(gameObjectIsActive,GameObjectIsActive);
+            LOAD(scriptClassName,MonoBehaviourGetScriptName);LOAD(unityFree,UnityFree);
+            LOAD(className,ClassName);LOAD(classParent,ClassParent);
             LOAD(stringNew,StringNew);LOAD(find,FindObject);LOAD(resolve,FromId);LOAD(component,ComponentByName);LOAD(childPath,FindTransform);
             LOAD(scale,ReadScale);LOAD(local,ReadLocalPosition);LOAD(setScale,SetScale);
             LOAD(position,ReadPosition);LOAD(setPosition,SetPosition);LOAD(rect,ReadRect);LOAD(rotation,ReadRotation);

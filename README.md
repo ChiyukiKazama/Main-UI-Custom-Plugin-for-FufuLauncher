@@ -6,7 +6,7 @@
 
 将发布包中的 MainUICustomizer.dll 和 config.ini 放入启动器插件子目录。升级时保留自己的 config.ini，只替换 DLL，完整重启游戏后生效。插件只读取配置，不改写用户设置。
 
-同一个 DLL 支持国服与国际服 7.2。插件根据宿主文件名选择原生入口表，并校验 PE 指纹和该表的 50 个入口字节。默认配置的 GameVersion 为 7.2，旧配置升级到 7.2 时需手动同步这一项。
+同一个 DLL 支持国服与国际服 7.2。插件根据宿主文件名选择原生入口表，并校验 PE 指纹和该表的 54 个入口字节。默认配置的 GameVersion 为 7.2，旧配置升级到 7.2 时需手动同步这一项。
 
 设置可在启动器配置页或 DLL 同目录的 UTF-8 config.ini 中修改。保存触发文件变更通知；相同选项值不会重复应用，空文件或无效配置保留上一份有效设置。
 
@@ -76,7 +76,7 @@ Value = GrpMainPage/MapInfo/BtnClock | GrpMainPage/NetworkLatency
 
 主界面按登记区域和自定义路径分流事件。整组隐藏时，该组动态特效通过原生批量子组件查询（`GetComponentsInChildren`）提取并参与显隐；相邻区域可以独立缩放。普通特效挂载或播放时，若所属分支没有显隐目标，就继承父级布局并跳过子树查找。已登记键位分支、控件预制体和新启用的图形分别处理，外部任务提示由原有组件来源登记。
 
-热路径所有原生与脚本组件均通过缓存的 `Type.GetType` 与 `GetComponent(Type)` 查找，避免 `GetComponent(string)` 触发的 `MonoScript` 线性扫描；图形的具体类型按 IL2CPP 类缓存，遮罩通过 Unity 活动遮罩注册表与生命周期事件维护，UI 画布引用在实例有效期内复用。节点层级遍历、路径拼接、激活状态与父链校验直接读取 Unity 原生 C++ `Transform` / `GameObject` 内存结构，跳过 IL2CPP 托管包装对象与 UTF-16/UTF-8 编码转换；键位识别直接基于 `MonoControlElement` 与 `MonoTeamBtn`，不依赖混淆战斗槽位脚本钩子。
+热路径组件查找彻底消除 `GetComponent(string)` 触发的 `MonoScript` 线性扫描：Unity 内置组件通过缓存的 `Type.GetType` 与 `GetComponent(Type)` 查找，`Assembly-CSharp` 脚本组件（键位、队伍、任务提示与主页面等）直接遍历原生 `GameObject` 组件表并按 `Il2CppClass*` 位掩码缓存匹配；图形的具体类型按 IL2CPP 类缓存，遮罩通过 Unity 活动遮罩注册表与生命周期事件维护，UI 画布引用在实例有效期内复用。节点层级遍历、路径拼接、激活状态与父链校验直接读取 Unity 原生 C++ `Transform` / `GameObject` 内存结构，跳过 IL2CPP 托管包装对象与 UTF-16/UTF-8 编码转换；键位识别直接基于 `MonoControlElement` 与 `MonoTeamBtn`，不依赖混淆战斗槽位脚本钩子。
 
 ## 构建与打包
 

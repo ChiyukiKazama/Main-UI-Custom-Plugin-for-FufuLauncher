@@ -24,6 +24,7 @@ namespace Native
         constexpr size_t CanvasRendererColor = 0x48;
         constexpr size_t RendererSceneHandle = 0x2FC;
         constexpr size_t RendererEnabled = 0x324;
+        constexpr size_t MonoBehaviourScriptingClass = 0x80;
         constexpr size_t TeamPcGroup = 0x150;
     }
 
@@ -80,6 +81,7 @@ namespace Native
         Method RendererUpdate;
         Method GameObjectIsActive;
         Method TypeFromName, DrawingComponentsInChildren, ComponentOfType;
+        Method MonoBehaviourGetScriptName, UnityFree, ClassName, ClassParent;
 
         constexpr bool MatchesFingerprint(uint32_t actualTimestamp, uint32_t actualImageSize) const
         {
@@ -142,6 +144,10 @@ namespace Native
         {0x7204800, "55 41 57 41 56 41 54 56 57 53 48 83 EC 40 48 8D 6C 24 40 48 C7 45 F0 FE FF FF FF 49 89 CF 80 3D CC 7B 97 FE 00 0F 84 AA"}, // TypeFromName
         {0x1A20F270, "48 83 EC 38 44 88 44 24 20 48 C7 44 24 30 00 00 00 00 C6 44 24 28 00 45 31 C0 41 B1 01 E8 DE 48 25 E7 90 48 83 C4 38 C3"}, // DrawingComponentsInChildren
         {0x14636A0, "48 89 5C 24 10 57 48 83 EC 50 48 8B F9 48 85 D2 75 04 33 DB EB 0B 48 8B CA E8 72 7A 05 FF 48 8B"}, // ComponentOfType
+        {0x14CCD90, "40 55 56 41 54 41 55 48 8D 6C 24 C1 48 81 EC B8 00 00 00 4C 8B E9 45 33 E4 48 8B 0D 20 CE 2D 04"}, // MonoBehaviourGetScriptName
+        {0x1A2E5A0, "48 89 5C 24 08 57 48 83 EC 20 48 8B 05 1F 24 D8 03 8B DA 48 8B F9 48 85 C0 75 35 48 8B 0D 1E E1"}, // UnityFree
+        {0x4BB270, "48 8B 41 70 C3"}, // ClassName
+        {0x4BB2C0, "8B 81 B0 00 00 00 48 85 C0 74 0B 48 8B 0D FE D7 70 05 48 03 01 C3 31 C0 C3"}, // ClassParent
     };
 
     // SHA256: b3001fc110b63e0e0ce24a77386e71d0eefaffaae244ea0c72645a659cb5ea6e
@@ -198,6 +204,10 @@ namespace Native
         {0x72040A0, "55 41 57 41 56 41 54 56 57 53 48 83 EC 40 48 8D 6C 24 40 48 C7 45 F0 FE FF FF FF 49 89 CF 80 3D 17 8A 97 FE 00 0F 84 AA"}, // TypeFromName
         {0x1A241530, "48 83 EC 38 44 88 44 24 20 48 C7 44 24 30 00 00 00 00 C6 44 24 28 00 45 31 C0 41 B1 01 E8 1E 36 22 E7 90 48 83 C4 38 C3"}, // DrawingComponentsInChildren
         {0x14646A0, "48 89 5C 24 10 57 48 83 EC 50 48 8B F9 48 85 D2 75 04 33 DB EB 0B 48 8B CA E8 12 79 05 FF 48 8B"}, // ComponentOfType
+        {0x14CDD90, "40 55 56 41 54 41 55 48 8D 6C 24 C1 48 81 EC B8 00 00 00 4C 8B E9 45 33 E4 48 8B 0D A0 BC 2D 04"}, // MonoBehaviourGetScriptName
+        {0x1A2F5A0, "48 89 5C 24 08 57 48 83 EC 20 48 8B 05 9F 12 D8 03 8B DA 48 8B F9 48 85 C0 75 35 48 8B 0D 1E D1"}, // UnityFree
+        {0x4BC100, "48 8B 81 88 00 00 00 C3"}, // ClassName
+        {0x4BC150, "8B 81 A4 00 00 00 48 85 C0 74 0B 48 8B 0D 6E C9 70 05 48 03 01 C3 31 C0 C3"}, // ClassParent
     };
 
     constexpr wchar_t FoldAscii(wchar_t value)
