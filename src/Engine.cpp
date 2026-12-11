@@ -196,6 +196,11 @@ namespace HUD
         std::vector<int> layoutIds;
         std::vector<int> maintainedLayouts;
         std::unordered_map<std::string,int> layoutPaths;
+        std::vector<int> topRightLayoutIds;
+        std::unordered_map<std::string,std::vector<int>> topRightDrawings;
+        struct TopRightState {int id=0;bool active=false,visible=false;float baseX=0,parentScaleX=1;};
+        std::vector<TopRightState> topRightStates;
+        bool topRightAlignmentDirty=false,wasMainActive=false;
         uint32_t effectiveMask=0;
         std::vector<Region> regions;
         struct Record
@@ -1107,6 +1112,8 @@ namespace HUD
             RestoreAll();maskOwnership={};layoutIds.clear();layoutPaths.clear();maskRecords.clear();records.clear();nodes.clear();covered.clear();attempted.clear();unitBindings.clear();
             partialRegions.clear();nextNodeSweep=nextRecordSweep=512;
             maintainedLayouts.clear();
+            topRightLayoutIds.clear();topRightDrawings.clear();topRightStates.clear();
+            topRightAlignmentDirty=false;wasMainActive=false;
             pendingStructuralNodes.clear();queuedStructuralNodes.clear();
             regions.clear();boundFields.clear();visibilityDirty.clear();layoutDirty.clear();added.clear();ClearFrame();
         }
@@ -2141,6 +2148,19 @@ namespace HUD
                 if(leaf || (request.second.topRight && settings->alignRightButtons))CacheLayoutRoot(request.first,request.second,false,leaf);
             }
             if(settings->scale!=1)EnsureScopedQuestLayouts();
+            topRightLayoutIds.clear();
+            topRightDrawings.clear();
+            if(settings->alignRightButtons)
+            {
+                for(int id:layoutIds)if(records.at(id).match.topRight)topRightLayoutIds.push_back(id);
+                for(const auto& pair:records)
+                {
+                    const auto& r=pair.second;
+                    if(!r.layoutOnly && r.match.topRight && !r.match.unit.empty())
+                        topRightDrawings[r.match.unit].push_back(r.id);
+                }
+            }
+            else {topRightStates.clear();topRightAlignmentDirty=false;}
         }
         void SelectLayoutTargets()
         {
@@ -2181,33 +2201,99 @@ namespace HUD
             if(invalidMatrices.count(parent))invalidMatrices.insert(transform);matrices[transform]=result;return result;
         }
         struct Unit {int transform=0;V2 center{};bool active=false,visible=false,topRight=false;float alignment=0;};
-        std::unordered_map<std::string,Unit> Units()
+        const UnitBinding* ResolveUnitBinding(const std::string& unitPath)
+        {
+            auto it=unitBindings.find(unitPath);
+            if(it!=unitBindings.end())
+            {
+                auto* t=Resolve(it->second.transform);
+                const bool buttonOk=!it->second.button || Resolve(it->second.button)==it->second.buttonToken;
+                if(t && t==it->second.token && buttonOk && NativePath(NativePtr(t),mainNativeTransform)==unitPath)
+                    return &it->second;
+                unitBindings.erase(it);
+            }
+            auto* t=Relative(Resolve(rootTransformId),unitPath);
+            if(!t)return nullptr;
+            void* nativeT=NativePtr(t);
+            if(!nativeT)return nullptr;
+            UnitBinding binding;
+            binding.transform=NativeId(nativeT);binding.token=t;
+            binding.rect=HasRect(Resolve(NativeId(NativeOwner(nativeT))));
+            binding.buttonToken=Relative(t,"Button");binding.button=Id(binding.buttonToken);
+            return &unitBindings.emplace(unitPath,binding).first->second;
+        }
+        bool UnitVisibleNow(const std::string& unitPath)
+        {
+            const auto it=topRightDrawings.find(unitPath);
+            if(it==topRightDrawings.end())return false;
+            for(int id:it->second)
+            {
+                const auto r=records.find(id);
+                if(r!=records.end() && !r->second.layoutOnly && !HiddenNow(r->second) && Active(r->second.transform))
+                    return true;
+            }
+            return false;
+        }
+        bool ParentLinear(void* nativeTransform,const Record& r,std::unordered_map<int,Matrix>& cache,Matrix& result);
+        bool CaptureTopRightStates(std::unordered_map<int,Matrix>& linears,std::vector<TopRightState>& out,bool& parentCollapsed)
+        {
+            out.clear();
+            parentCollapsed=false;
+            if(!settings || !settings->alignRightButtons || topRightLayoutIds.empty())return false;
+            out.reserve(topRightLayoutIds.size());
+            for(int id:topRightLayoutIds)
+            {
+                const auto it=records.find(id);
+                if(it==records.end() || !it->second.layoutRoot || !it->second.match.topRight)continue;
+                const auto& r=it->second;
+                auto* transform=Resolve(r.transform);
+                if(!transform || transform!=r.token)continue;
+                void* nativeT=NativePtr(transform);
+                if(!nativeT)continue;
+                TopRightState state;
+                state.id=r.layoutTarget?id:-id;
+                if(const auto* binding=ResolveUnitBinding(r.match.unit))
+                    state.active=Active(binding->transform) && (!binding->button || (Resolve(binding->button)==binding->buttonToken && Active(binding->button)));
+                state.visible=state.active && UnitVisibleNow(r.match.unit);
+                if(state.active)
+                {
+                    V2 current{};
+                    if(r.rect)api.position(transform,&current,nullptr);
+                    else {V3 local{};api.local(transform,&local,nullptr);current={local.x,local.y};}
+                    state.baseX=(!r.layout.applied || !Near(current.x,r.layout.appliedPosition.x))?current.x:r.layout.position.x;
+                    Matrix parent{};
+                    if(!ParentLinear(nativeT,r,linears,parent) || std::abs(parent.a*parent.d-parent.b*parent.c)<.0001f)
+                        parentCollapsed=true;
+                    else state.parentScaleX=parent.a;
+                }
+                out.push_back(state);
+            }
+            return !out.empty();
+        }
+        bool SameTopRightStates(const std::vector<TopRightState>& a,const std::vector<TopRightState>& b)
+        {
+            if(a.size()!=b.size())return false;
+            for(size_t i=0;i<a.size();++i)
+            {
+                if(a[i].id!=b[i].id || a[i].active!=b[i].active || a[i].visible!=b[i].visible)return false;
+                if(a[i].active && (!Near(a[i].baseX,b[i].baseX) || !Near(a[i].parentScaleX,b[i].parentScaleX,.001f)))return false;
+            }
+            return true;
+        }
+        std::unordered_map<std::string,Unit> Units(bool* topRightSlotsActive=nullptr)
         {
             std::unordered_map<std::string,Unit> result;
             for(int id:layoutDirty)
             {
                 const auto& r=records.at(id);if(!r.layoutTarget || r.layoutSource)continue;
                 auto& unit=result[r.match.unit];unit.topRight=r.match.topRight;if(unit.transform)continue;
-                auto it=unitBindings.find(r.match.unit);
-                if(it==unitBindings.end())
-                {
-                    UnitBinding binding;auto* t=Relative(Resolve(rootTransformId),r.match.unit);
-                    if(t)
-                    {
-                        void* nativeT=NativePtr(t);
-                        binding.transform=NativeId(nativeT);binding.token=t;
-                        binding.rect=HasRect(Resolve(NativeId(NativeOwner(nativeT))));
-                        binding.buttonToken=Relative(t,"Button");binding.button=Id(binding.buttonToken);
-                    }
-                    it=unitBindings.emplace(r.match.unit,binding).first;
-                }
-                const auto& binding=it->second;auto* t=Resolve(binding.transform);
-                if(!t || t!=binding.token || NativePath(NativePtr(t),mainNativeTransform)!=r.match.unit)continue;
-                unit.transform=binding.transform;
+                const auto* binding=ResolveUnitBinding(r.match.unit);
+                if(!binding)continue;
+                unit.transform=binding->transform;
                 if(settings->alignRightButtons)
                 {
                     unit.center=Point(MatrixOf(unit.transform),{});
-                    unit.active=Active(unit.transform) && (!binding.button || (Resolve(binding.button)==binding.buttonToken && Active(binding.button)));
+                    unit.active=Active(unit.transform) && (!binding->button || (Resolve(binding->button)==binding->buttonToken && Active(binding->button)));
                 }
             }
             if(settings->alignRightButtons)
@@ -2219,6 +2305,7 @@ namespace HUD
                     if(it!=result.end() && it->second.topRight && !it->second.visible && !HiddenNow(r))it->second.visible=Active(r.transform);
                 }
                 std::vector<Unit*> slots;for(auto& pair:result)if(pair.second.topRight && pair.second.active)slots.push_back(&pair.second);
+                if(topRightSlotsActive)*topRightSlotsActive=!slots.empty();
                 std::sort(slots.begin(),slots.end(),[](const Unit* a,const Unit* b){return a->center.x<b->center.x;});
                 const auto visible=static_cast<size_t>(std::count_if(slots.begin(),slots.end(),[](const Unit* unit){return unit->visible;}));
                 size_t next=slots.size()-visible;for(auto* unit:slots)if(unit->visible)unit->alignment=slots[next++]->center.x-unit->center.x;
@@ -2227,13 +2314,22 @@ namespace HUD
         }
         void ApplyLayouts()
         {
-            ObserveLayouts();auto units=Units();Rect rootRect{};api.rect(Resolve(rootTransformId),&rootRect,nullptr);
+            ObserveLayouts();
+            bool topRightSlotsActive=false;
+            auto units=Units(&topRightSlotsActive);
+            Rect rootRect{};api.rect(Resolve(rootTransformId),&rootRect,nullptr);
             const bool horizontal=rootRect.width-settings->marginLeft-settings->marginRight>1;
             const bool vertical=rootRect.height-settings->marginTop-settings->marginBottom>1;
+            bool touchedTopRight=false;
             for(int id:layoutDirty)
             {
                 auto& r=records.at(id);if(!r.layoutTarget || !Identity(r))continue;auto* transform=Resolve(r.transform);
                 if(!r.layoutRoot && !Active(r.transform))continue;
+                if(r.match.topRight && settings->alignRightButtons)
+                {
+                    touchedTopRight=true;
+                    if(!topRightSlotsActive){topRightAlignmentDirty=true;continue;}
+                }
                 V2 shift{},delta{};
                 if(!r.layoutSource)
                 {
@@ -2271,6 +2367,28 @@ namespace HUD
                 const auto& r=records.at(id);
                 if(r.layoutTarget && (r.applyScale || !Same(r.canvasShift,V2{})))maintainedLayouts.push_back(id);
             }
+            if(touchedTopRight && settings->alignRightButtons && topRightSlotsActive)
+            {
+                std::unordered_map<int,Matrix> snapshotLinears;
+                bool collapsed=false;
+                const bool ok=CaptureTopRightStates(snapshotLinears,topRightStates,collapsed);
+                const bool anyActive=ok && std::any_of(topRightStates.begin(),topRightStates.end(),[](const TopRightState& s){return s.active;});
+                topRightAlignmentDirty=!anyActive || collapsed;
+            }
+        }
+        void SyncTopRightAlignment(std::unordered_map<int,Matrix>& linears)
+        {
+            std::vector<TopRightState> current;
+            bool parentCollapsed=false;
+            if(!CaptureTopRightStates(linears,current,parentCollapsed))return;
+            const bool anyActive=std::any_of(current.begin(),current.end(),[](const TopRightState& s){return s.active;});
+            if(!anyActive || parentCollapsed){topRightAlignmentDirty=true;return;}
+            if(!topRightAlignmentDirty && SameTopRightStates(current,topRightStates))return;
+            matrices.clear();invalidMatrices.clear();layoutByTransform.clear();layoutDirty.clear();
+            for(int id:topRightLayoutIds)layoutDirty.insert(id);
+            SelectLayoutTargets();
+            ApplyLayouts();
+            linears.clear();
         }
         void UpdateHiddenDrawings(const std::unordered_set<int>& dirty)
         {
@@ -2301,15 +2419,28 @@ namespace HUD
         void MaintainLayouts()
         {
             if(maskOwnership.seeded && !LayoutDemand()){maskOwnership={};maskBelowBloom.Clear();}
-            if(!settings || restored || faulted.load() || maintainedLayouts.empty() || !LayoutDemand())return;
+            if(!settings || restored || faulted.load() || !LayoutDemand())return;
+            if(maintainedLayouts.empty() && (!settings->alignRightButtons || topRightLayoutIds.empty()))return;
             if(Resolve(rootId)!=rootToken)return;
             const bool mainActive=NativeIsActive(NativePtr(rootToken));
-            if(!mainActive && scopedLayoutNativeRoots.empty())
+            if(!mainActive)
             {
-                if(!changedLayouts.empty() || !maskOwnership.pending.empty())RefreshMasks();
-                return;
+                if(wasMainActive && settings->alignRightButtons)topRightAlignmentDirty=true;
+                wasMainActive=false;
+                if(scopedLayoutNativeRoots.empty())
+                {
+                    if(!changedLayouts.empty() || !maskOwnership.pending.empty())RefreshMasks();
+                    return;
+                }
+            }
+            else
+            {
+                if(!wasMainActive && settings->alignRightButtons)topRightAlignmentDirty=true;
+                wasMainActive=true;
             }
             std::unordered_map<int,Matrix> linears;
+            if(mainActive && settings->alignRightButtons && !topRightLayoutIds.empty())
+                SyncTopRightAlignment(linears);
             // One controller owns each unit. Native animations keep all child
             // transforms; only the unit's position and scale are composed here.
             for(int id:maintainedLayouts)
@@ -2593,13 +2724,27 @@ namespace HUD
                 if(layoutTargetChanged || ((force || added.count(r.id) || scaleChanged || (r.match.edges&edges) || (r.match.topRight && alignChanged)) &&
                     (layoutNeeded || r.layout.changed)))layoutDirty.insert(r.id);
             }
-            if(topVisibility && (old.alignRightButtons || settings->alignRightButtons))
+            bool anyTopRightDirty=topVisibility;
+            if(!anyTopRightDirty && (old.alignRightButtons || settings->alignRightButtons))
+                for(int id:layoutDirty)if(const auto it=records.find(id);it!=records.end() && it->second.match.topRight){anyTopRightDirty=true;break;}
+            if(anyTopRightDirty && (old.alignRightButtons || settings->alignRightButtons))
                 for(const auto& pair:records)if(pair.second.match.topRight)layoutDirty.insert(pair.first);
             if(!layoutDirty.empty())
             {
                 SelectLayoutTargets();
                 for(int id:layoutDirty){auto& r=records.at(id);if(!r.layoutTarget && r.layout.changed)RestoreLayout(r);}
-                if(LayoutDemand())ApplyLayouts();
+                const bool mainActive=rootToken && NativeIsActive(NativePtr(rootToken));
+                if(settings->alignRightButtons && !mainActive)
+                {
+                    for(auto it=layoutDirty.begin();it!=layoutDirty.end();)
+                    {
+                        const auto r=records.find(*it);
+                        if(r!=records.end() && r->second.layoutRoot && r->second.match.topRight && r->second.layoutTarget)
+                        {topRightAlignmentDirty=true;it=layoutDirty.erase(it);}
+                        else ++it;
+                    }
+                }
+                if(LayoutDemand() && !layoutDirty.empty())ApplyLayouts();
             }
             UpdateHiddenDrawings(visibilityDirty);RefreshMasks();
         }
