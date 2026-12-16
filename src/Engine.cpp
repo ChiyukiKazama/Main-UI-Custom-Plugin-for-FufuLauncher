@@ -44,7 +44,7 @@ namespace HUD
         using AwakeFn=void(__fastcall*)(void*,void*);
         using EffectSetObjectFn=void(__fastcall*)(void*,void*,void*);
         using AddOptionFn=void*(__fastcall*)(void*,int,void*);
-        using PrefabFn=void*(__fastcall*)(void*,int,void*,void*,void*);
+        using PrefabFn=void*(__fastcall*)(void*,int,void*,void*,bool,void*);
         using RegistryFn=void*(__fastcall*)(void*);
         using QuestInitFn=void(__fastcall*)(void*,void*,void*);
         using NativeSetParentFn=bool(__fastcall*)(void*,void*,int);
@@ -298,14 +298,14 @@ namespace HUD
         {*reinterpret_cast<T*>(static_cast<unsigned char*>(value)+offset)=data;}
 
         // Native Unity C++ object accessors avoid IL2CPP wrapper allocations and string conversions.
-        void* NativePtr(const void* managed){return managed?ReadField<void*>(managed,Native::Unity72::ManagedCachedPtr):nullptr;}
-        int NativeId(const void* native){return native?ReadField<int32_t>(native,Native::Unity72::ObjectInstanceId):0;}
+        void* NativePtr(const void* managed){return managed?ReadField<void*>(managed,Native::Unity73::ManagedCachedPtr):nullptr;}
+        int NativeId(const void* native){return native?ReadField<int32_t>(native,Native::Unity73::ObjectInstanceId):0;}
         int Id(const void* managed){return NativeId(NativePtr(managed));}
-        void* NativeOwner(const void* nativeComp){return nativeComp?ReadField<void*>(nativeComp,Native::Unity72::ComponentGameObject):nullptr;}
+        void* NativeOwner(const void* nativeComp){return nativeComp?ReadField<void*>(nativeComp,Native::Unity73::ComponentGameObject):nullptr;}
         void* NativeTransformOf(const void* nativeGO)
         {
-            if(!nativeGO || ReadField<int32_t>(nativeGO,Native::Unity72::GameObjectComponentCount)<=0)return nullptr;
-            const auto* comps=ReadField<const unsigned char*>(nativeGO,Native::Unity72::GameObjectComponents);
+            if(!nativeGO || ReadField<int32_t>(nativeGO,Native::Unity73::GameObjectComponentCount)<=0)return nullptr;
+            const auto* comps=ReadField<const unsigned char*>(nativeGO,Native::Unity73::GameObjectComponents);
             return comps?ReadField<void*>(comps,0x08):nullptr;
         }
         void* NativeTransformFromManaged(const void* managed,bool gameObject)
@@ -315,25 +315,25 @@ namespace HUD
             void* go=gameObject?native:NativeOwner(native);
             return NativeTransformOf(go);
         }
-        void* NativeParent(const void* nativeTransform){return nativeTransform?ReadField<void*>(nativeTransform,Native::Unity72::TransformParent):nullptr;}
-        int NativeChildCount(const void* nativeTransform){return nativeTransform?ReadField<int32_t>(nativeTransform,Native::Unity72::TransformChildCount):0;}
+        void* NativeParent(const void* nativeTransform){return nativeTransform?ReadField<void*>(nativeTransform,Native::Unity73::TransformParent):nullptr;}
+        int NativeChildCount(const void* nativeTransform){return nativeTransform?ReadField<int32_t>(nativeTransform,Native::Unity73::TransformChildCount):0;}
         void* NativeChild(const void* nativeTransform,int index)
         {
             if(!nativeTransform || index<0 || index>=NativeChildCount(nativeTransform))return nullptr;
-            void* const* children=ReadField<void* const*>(nativeTransform,Native::Unity72::TransformChildren);
+            void* const* children=ReadField<void* const*>(nativeTransform,Native::Unity73::TransformChildren);
             return children?children[index]:nullptr;
         }
-        bool NativeActiveSelf(const void* nativeGO){return nativeGO && ReadField<uint8_t>(nativeGO,Native::Unity72::GameObjectActiveSelf)!=0;}
+        bool NativeActiveSelf(const void* nativeGO){return nativeGO && ReadField<uint8_t>(nativeGO,Native::Unity73::GameObjectActiveSelf)!=0;}
         bool NativeIsActive(void* nativeGO)
         {
             if(!nativeGO)return false;
-            const uint8_t cached=ReadField<uint8_t>(nativeGO,Native::Unity72::GameObjectActiveCached);
+            const uint8_t cached=ReadField<uint8_t>(nativeGO,Native::Unity73::GameObjectActiveCached);
             if(cached!=0xFF)return cached!=0;
             return api.gameObjectIsActive?api.gameObjectIsActive(nativeGO):NativeActiveSelf(nativeGO);
         }
         std::string_view NativeNameView(const void* nativeGO)
         {
-            const char* name=nativeGO?ReadField<const char*>(nativeGO,Native::Unity72::GameObjectName):nullptr;
+            const char* name=nativeGO?ReadField<const char*>(nativeGO,Native::Unity73::GameObjectName):nullptr;
             if(!name || !*name)return {};
             return {name,::strnlen(name,512)};
         }
@@ -483,8 +483,8 @@ namespace HUD
             if(monoBehaviourTypeKnown || !nativeComp || !(api.scriptClassName || api.className))return;
             void* nativeGO=NativeOwner(nativeComp);
             if(!nativeGO)return;
-            const auto count=ReadField<int32_t>(nativeGO,Native::Unity72::GameObjectComponentCount);
-            const auto* pairs=ReadField<const NativeComponentPair*>(nativeGO,Native::Unity72::GameObjectComponents);
+            const auto count=ReadField<int32_t>(nativeGO,Native::Unity73::GameObjectComponentCount);
+            const auto* pairs=ReadField<const NativeComponentPair*>(nativeGO,Native::Unity73::GameObjectComponents);
             if(!pairs || count<=0 || count>256)return;
             for(int32_t i=0;i<count;++i)
                 if(pairs[i].component==nativeComp)
@@ -522,15 +522,15 @@ namespace HUD
         void* FindNativeScriptComponent(void* nativeGO,uint32_t mask,uint32_t* matchedTagOut=nullptr)
         {
             if(!nativeGO || !mask || !CanUseNativeScriptLookup())return nullptr;
-            const auto count=ReadField<int32_t>(nativeGO,Native::Unity72::GameObjectComponentCount);
-            const auto* pairs=ReadField<const NativeComponentPair*>(nativeGO,Native::Unity72::GameObjectComponents);
+            const auto count=ReadField<int32_t>(nativeGO,Native::Unity73::GameObjectComponentCount);
+            const auto* pairs=ReadField<const NativeComponentPair*>(nativeGO,Native::Unity73::GameObjectComponents);
             if(!pairs || count<=0 || count>256)return nullptr;
             for(int32_t i=0;i<count;++i)
             {
                 if(pairs[i].typeIndex!=monoBehaviourTypeIndex)continue;
                 void* nativeComp=pairs[i].component;
                 if(!nativeComp)continue;
-                void* sc=ReadField<void*>(nativeComp,Native::Unity72::MonoBehaviourScriptingClass);
+                void* sc=ReadField<void*>(nativeComp,Native::Unity73::MonoBehaviourScriptingClass);
                 void* klass=sc?ReadField<void*>(sc,8):nullptr;
                 if(!klass)continue;
                 uint32_t tags=TagNone;
@@ -616,7 +616,7 @@ namespace HUD
             {
                 // MonoTeamBtn serializes its keyboard number separately from the controller hint.
                 if(auto* row=static_cast<unsigned char*>(Component(object,"MonoTeamBtn")))
-                    state.teamPcGroupNative=NativePtr(ReadField<void*>(row,Native::Unity72::TeamPcGroup));
+                    state.teamPcGroupNative=NativePtr(ReadField<void*>(row,Native::Unity73::TeamPcGroup));
             }
             return state;
         }
@@ -710,11 +710,11 @@ namespace HUD
         void SuppressNativeRenderer(void* nativeRenderer)
         {
             if(!nativeRenderer || !originalRendererUpdate)return;
-            if(ReadField<int32_t>(nativeRenderer,Native::Unity72::RendererSceneHandle)==-1)return;
-            const uint8_t orig=ReadField<uint8_t>(nativeRenderer,Native::Unity72::RendererEnabled);
-            WriteField<uint8_t>(nativeRenderer,Native::Unity72::RendererEnabled,0);
+            if(ReadField<int32_t>(nativeRenderer,Native::Unity73::RendererSceneHandle)==-1)return;
+            const uint8_t orig=ReadField<uint8_t>(nativeRenderer,Native::Unity73::RendererEnabled);
+            WriteField<uint8_t>(nativeRenderer,Native::Unity73::RendererEnabled,0);
             originalRendererUpdate(nativeRenderer);
-            WriteField<uint8_t>(nativeRenderer,Native::Unity72::RendererEnabled,orig);
+            WriteField<uint8_t>(nativeRenderer,Native::Unity73::RendererEnabled,orig);
         }
         void ReleaseCanvasEntry(void* nativeComp,HiddenCanvas entry,bool restoreVisual)
         {
@@ -726,7 +726,7 @@ namespace HUD
             Guard([&]{
                 auto* managed=api.resolve(entry.id,nullptr);
                 if(!managed || managed!=entry.managedToken || NativePtr(managed)!=nativeComp || NativeId(nativeComp)!=entry.id)return;
-                Color current=ReadField<Color>(nativeComp,Native::Unity72::CanvasRendererColor);
+                Color current=ReadField<Color>(nativeComp,Native::Unity73::CanvasRendererColor);
                 if(Near(current.a,0.f,.00001f))
                 {
                     current.a=entry.savedAlpha;
@@ -815,7 +815,7 @@ namespace HUD
                     {
                         hiddenNativeById.erase(it->second.id);
                         UnlinkHiddenBelow(hiddenCanvasBelow,nativeComp,it->second.ancestors);
-                        const Color current=ReadField<Color>(nativeComp,Native::Unity72::CanvasRendererColor);
+                        const Color current=ReadField<Color>(nativeComp,Native::Unity73::CanvasRendererColor);
                         it->second={r.id,r.token,std::isfinite(current.a)?current.a:1.f,false,std::move(ancestors)};
                         LinkHiddenBelow(hiddenCanvasBelow,nativeComp,it->second.ancestors);
                     }
@@ -828,7 +828,7 @@ namespace HUD
                 }
                 else
                 {
-                    const Color current=ReadField<Color>(nativeComp,Native::Unity72::CanvasRendererColor);
+                    const Color current=ReadField<Color>(nativeComp,Native::Unity73::CanvasRendererColor);
                     auto [ins,ok]=hiddenCanvases.emplace(nativeComp,HiddenCanvas{r.id,r.token,std::isfinite(current.a)?current.a:1.f,false,std::move(ancestors)});
                     LinkHiddenBelow(hiddenCanvasBelow,nativeComp,ins->second.ancestors);
                     it=ins;
@@ -837,7 +837,7 @@ namespace HUD
                 hiddenCanvasBloom.Insert(nativeComp);
                 hasHiddenCanvases.store(true,std::memory_order_release);
                 Guard([&]{
-                    Color current=ReadField<Color>(nativeComp,Native::Unity72::CanvasRendererColor);
+                    Color current=ReadField<Color>(nativeComp,Native::Unity73::CanvasRendererColor);
                     if(std::isfinite(current.a) && !Near(current.a,0.f,.00001f))
                     {
                         it->second.savedAlpha=current.a;
@@ -862,7 +862,7 @@ namespace HUD
             for(auto& [nativeComp,entry]:canvases)ReleaseCanvasEntry(nativeComp,std::move(entry),true);
             for(auto& [nativeComp,entry]:renderers)ReleaseRendererEntry(nativeComp,std::move(entry),true);
         }
-        // Both 7.2 clients keep enabled masks in IndexedSet<T>. Its List<T>
+        // Both 7.3 clients keep enabled masks in IndexedSet<T>. Its List<T>
         // holds the managed array at 0x10 and logical size at 0x18.
         struct TrackedMask
         {
@@ -2972,8 +2972,8 @@ namespace HUD
         {originalInteeKeyRefresh(panel,method);QueueInteeKeys(panel);}
         void __fastcall OnInteeSwitchKeyRefresh(void* panel,void* method)
         {originalInteeSwitchKeyRefresh(panel,method);QueueInteeKeys(panel);}
-        void* __fastcall OnPrefabInstance(void* plugin,int index,void* parent,void* mount,void* method)
-        {auto* result=originalPrefabInstance(plugin,index,parent,mount,method);QueueVisual(result,UI::PresetCount,nullptr,true,false,false,nullptr,true);return result;}
+        void* __fastcall OnPrefabInstance(void* plugin,int index,void* parent,void* mount,bool option,void* method)
+        {auto* result=originalPrefabInstance(plugin,index,parent,mount,option,method);QueueVisual(result,UI::PresetCount,nullptr,true,false,false,nullptr,true);return result;}
 
         // Event-driven visibility hooks: zero steady-state per-frame polling.
         void __fastcall OnCRSetColor(void* nativeCR,const Color* color)
