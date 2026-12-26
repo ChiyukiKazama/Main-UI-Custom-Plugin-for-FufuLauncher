@@ -9,11 +9,11 @@ function Assert-Version([string]$Version) {
 }
 
 function Get-SourceVersion([string]$Root) {
-    $header=[IO.File]::ReadAllText((Join-Path $Root 'src/Version.h'))
-    $match=[regex]::Match($header,'(?m)^#define MAIN_UI_CUSTOMIZER_VERSION "([^"]+)"\s*$')
-    if (-not $match.Success) { throw 'Cannot read source version.' }
-    Assert-Version $match.Groups[1].Value
-    return $match.Groups[1].Value
+    $general=Get-General ([IO.File]::ReadAllText((Join-Path $Root 'config.ini')))
+    if ((Get-GeneralValueMatch $general 'File').Value -cne 'MainUICustomizer.dll') { throw 'Default INI DLL filename mismatch.' }
+    $version=(Get-GeneralValueMatch $general 'Version').Value
+    Assert-Version $version
+    return $version
 }
 
 function Get-General([string]$Text) {
@@ -29,15 +29,8 @@ function Get-GeneralValueMatch([Text.RegularExpressions.Group]$Body,[string]$Key
 }
 
 function Get-PackageConfig([string]$Root,[string]$Version) {
-    $utf8=[Text.UTF8Encoding]::new($false,$true)
-    $bytes=[IO.File]::ReadAllBytes((Join-Path $Root 'config.ini'))
-    $text=$utf8.GetString($bytes)
-    $body=Get-General $text
-    if ((Get-GeneralValueMatch $body 'File').Value -cne 'MainUICustomizer.dll') { throw 'Default INI DLL filename mismatch.' }
-    # The build version is authoritative; preserve all other configuration verbatim.
-    $value=Get-GeneralValueMatch $body 'Version'
-    $index=$body.Index+$value.Index
-    return ,$utf8.GetBytes($text.Substring(0,$index)+$Version+$text.Substring($index+$value.Length))
+    if ((Get-SourceVersion $Root) -cne $Version) { throw 'Build version differs from config.ini.' }
+    return ,([IO.File]::ReadAllBytes((Join-Path $Root 'config.ini')))
 }
 
 function Get-BytesHash([byte[]]$Bytes) {
@@ -59,8 +52,7 @@ function Assert-PeDll([string]$Path,[string]$Version) {
 
 function Get-LoadAuditHash([string]$Root) {
     # Pin the reviewed non-game entry guard, global initializers and build inputs.
-    # Version resources are data only and are generated separately for dispatch.
-    $files=@(Get-ChildItem -LiteralPath (Join-Path $Root 'src') -File | Where-Object { $_.Extension -in '.cpp','.h' -and $_.Name -ne 'Version.h' })
+    $files=@(Get-ChildItem -LiteralPath (Join-Path $Root 'src') -File | Where-Object { $_.Extension -in '.cpp','.h' })
     $files+=@(Get-ChildItem -LiteralPath (Join-Path $Root 'vendor/minhook') -Recurse -File | Where-Object { $_.Extension -in '.c','.h' })
     $files+=Get-Item -LiteralPath (Join-Path $Root 'MainUICustomizer.vcxproj')
     $text=[Text.StringBuilder]::new()
@@ -97,7 +89,7 @@ function Assert-Package([string]$Root,[string]$Directory,[string]$Version,[strin
             $stream=$entry.Open(); $memory=[IO.MemoryStream]::new()
             try { $stream.CopyTo($memory); $bytes=$memory.ToArray() } finally { $stream.Dispose(); $memory.Dispose() }
             if ($entry.FullName -ceq 'config.ini') {
-                if ((Get-BytesHash $bytes) -cne (Get-BytesHash (Get-PackageConfig $Root $Version))) { throw 'ZIP does not contain the versioned repository default INI.' }
+                if ((Get-BytesHash $bytes) -cne (Get-BytesHash (Get-PackageConfig $Root $Version))) { throw 'ZIP does not contain the repository default INI.' }
             } elseif ((Get-BytesHash $bytes) -cne $report.packedSHA256) { throw 'ZIP DLL hash mismatch.' }
         }
     } finally { $zip.Dispose() }

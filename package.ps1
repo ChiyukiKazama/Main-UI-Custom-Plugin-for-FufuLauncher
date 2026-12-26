@@ -1,15 +1,11 @@
 param([string]$OutputDirectory='')
-$ErrorActionPreference='Stop'
+. (Join-Path $PSScriptRoot '.github/ci/Common.ps1')
 $pluginRoot=(Resolve-Path -LiteralPath $PSScriptRoot).Path
 $dll=Join-Path $pluginRoot 'bin\x64\Release\MainUICustomizer.dll'
 $config=Join-Path $pluginRoot 'config.ini'
 if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) { throw 'Build Release/x64 first.' }
-$version=(Get-Item -LiteralPath $dll).VersionInfo.ProductVersion
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'DLL product version is missing or invalid; rebuild first.' }
-$configText=[IO.File]::ReadAllText($config)
-$general=[regex]::Match($configText,'(?ms)^\[General\][ \t]*\r?\n(?<body>.*?)(?=^\[|\z)')
-$configVersion=[regex]::Match($general.Groups['body'].Value,'(?m)^Version[ \t]*=[ \t]*(?<version>\S+)[ \t]*\r?$').Groups['version'].Value
-if ($configVersion -cne $version) { throw "Configuration version '$configVersion' differs from DLL version '$version'. Update it explicitly before packaging." }
+$version=Get-SourceVersion $pluginRoot
+Assert-PeDll $dll $version
 $sourceHashes=@{}
 foreach ($source in @($dll,$config)) { $sourceHashes[[IO.Path]::GetFileName($source)]=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash }
 $dist=if($OutputDirectory){[IO.Path]::GetFullPath($OutputDirectory)}else{Join-Path $pluginRoot 'dist'}

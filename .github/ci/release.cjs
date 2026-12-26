@@ -107,10 +107,8 @@ async function publishRelease({ api, version, commit, zip, zipHash, ref, loadPas
 async function main() {
   const env = process.env;
   if (env.GITHUB_EVENT_NAME !== 'workflow_dispatch') throw Error('Only workflow_dispatch may publish.');
-  const event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
   const version = env.RELEASE_VERSION;
   assertVersion(version);
-  if (event.inputs?.version !== version) throw Error('Dispatch version differs from validated build version.');
   const commit = env.GITHUB_SHA;
   if (execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim() !== commit) throw Error('Checkout differs from build commit.');
   const directory = path.resolve('dist/ci');

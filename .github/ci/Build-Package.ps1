@@ -1,10 +1,8 @@
-param([string]$Version='', [string]$Commit=$env:GITHUB_SHA,
+param([string]$Commit=$env:GITHUB_SHA,
     [string]$OutputDirectory='', [string]$WorkDirectory='')
 . (Join-Path $PSScriptRoot 'Common.ps1')
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-$baseVersion=Get-SourceVersion $root
-if (-not $Version) { $Version=$baseVersion }
-Assert-Version $Version
+$Version=Get-SourceVersion $root
 if ($Commit -cnotmatch '^[0-9a-f]{40}\z') { throw 'An exact build commit SHA is required.' }
 if (-not $OutputDirectory) { $OutputDirectory=Join-Path $root 'dist/ci' }
 if (-not $WorkDirectory) { $WorkDirectory=Join-Path $root 'obj/ci' }
@@ -14,20 +12,11 @@ if (Test-Path -LiteralPath $work) { throw 'CI work directory already exists; ref
 if (Test-Path -LiteralPath $output) { throw 'Artifact directory already exists; refusing to overwrite it.' }
 $config=Get-PackageConfig $root $Version
 New-Item -ItemType Directory -Path $work | Out-Null
-$resource=Join-Path $work 'version'
-New-Item -ItemType Directory -Path $resource | Out-Null
-[IO.File]::WriteAllText((Join-Path $resource 'Version.h'),@"
-#pragma once
-#define MAIN_UI_CUSTOMIZER_VERSION "$Version"
-#define MAIN_UI_CUSTOMIZER_FILE_VERSION $($Version.Replace('.',',')),0
-#define MAIN_UI_CUSTOMIZER_FILE_VERSION_STRING "$Version.0"
-"@+"`r`n",[Text.UTF8Encoding]::new($false))
-Copy-Item -LiteralPath (Join-Path $root 'src/MainUICustomizer.rc') -Destination (Join-Path $resource 'MainUICustomizer.rc')
 $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 $msbuild=@(& $vswhere -latest -products '*' -version '[18.0,19.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'MSBuild\**\Bin\MSBuild.exe') | Select-Object -First 1
 if ($LASTEXITCODE -ne 0 -or -not $msbuild) { throw 'Visual Studio 2026 MSBuild with C++ tools is required.' }
 $build=Join-Path $work 'build'
-& $msbuild (Join-Path $root 'MainUICustomizer.vcxproj') /m /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 "/p:OutDir=$build\" "/p:IntDir=$work\intermediate\" "/p:VersionResourceFile=$resource\MainUICustomizer.rc"
+& $msbuild (Join-Path $root 'MainUICustomizer.vcxproj') /m /nologo /v:minimal /p:Configuration=Release /p:Platform=x64 /p:PlatformToolset=v145 "/p:OutDir=$build\" "/p:IntDir=$work\intermediate\"
 if ($LASTEXITCODE -ne 0) { throw 'Release x64 v145 build failed.' }
 $dll=Join-Path $build 'MainUICustomizer.dll'
 Assert-PeDll $dll $Version
@@ -70,7 +59,7 @@ $zip=Join-Path $output $zipName
 Compress-Archive -LiteralPath @((Join-Path $stage 'MainUICustomizer.dll'),(Join-Path $stage 'config.ini')) -DestinationPath $zip
 $zipHash=(Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText((Join-Path $output "$zipName.sha256"),"$zipHash  $zipName`n")
-[ordered]@{plugin='MainUICustomizer';version=$Version;baseVersion=$baseVersion;commit=$Commit;upxVersion=$policy.upxVersion;upxArchiveSHA256=$policy.upxSHA256;
+[ordered]@{plugin='MainUICustomizer';version=$Version;commit=$Commit;upxVersion=$policy.upxVersion;upxArchiveSHA256=$policy.upxSHA256;
     originalBytes=$originalBytes;packedBytes=$packedBytes;reductionPercent=[math]::Round(100*(1-$packedBytes/$originalBytes),2);
     originalSHA256=$originalHash;packedSHA256=$packedHash;unpackedSHA256=(Get-FileHash -LiteralPath $unpacked).Hash.ToLowerInvariant();
     zipSHA256=$zipHash;iniSHA256=(Get-BytesHash $config);integrityPassed=$true;decompressionPassed=$true;loadPassed=$loadPassed} |

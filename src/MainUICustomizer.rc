@@ -1,9 +1,9 @@
 #include <winver.h>
-#include "Version.h"
+#include "PluginVersion.g.h"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION MAIN_UI_CUSTOMIZER_FILE_VERSION
- PRODUCTVERSION MAIN_UI_CUSTOMIZER_FILE_VERSION
+ FILEVERSION PLUGIN_FILE_VERSION
+ PRODUCTVERSION PLUGIN_FILE_VERSION
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
  FILEFLAGS VS_FF_DEBUG
@@ -19,11 +19,11 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "FileDescription", "MainUICustomizer"
-            VALUE "FileVersion", MAIN_UI_CUSTOMIZER_FILE_VERSION_STRING
+            VALUE "FileVersion", PLUGIN_FILE_VERSION_STRING
             VALUE "InternalName", "MainUICustomizer"
             VALUE "OriginalFilename", "MainUICustomizer.dll"
             VALUE "ProductName", "MainUICustomizer"
-            VALUE "ProductVersion", MAIN_UI_CUSTOMIZER_VERSION
+            VALUE "ProductVersion", PLUGIN_VERSION
         END
     END
     BLOCK "VarFileInfo"

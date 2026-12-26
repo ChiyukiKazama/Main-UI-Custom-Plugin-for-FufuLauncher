@@ -4,11 +4,7 @@
 
 ## 安装与配置
 
-将发布包中的 MainUICustomizer.dll 和 config.ini 放入启动器插件子目录。升级时保留自己的 config.ini，只替换 DLL，完整重启游戏后生效。插件只读取配置，不改写用户设置。
-
-同一个 DLL 支持国服与国际服 7.3。插件根据宿主文件名选择原生入口表，并校验 PE 指纹和该表的 54 个入口字节。默认配置的 GameVersion 为 7.3，旧配置升级到 7.3 时需手动同步这一项。
-
-设置可在启动器配置页或 DLL 同目录的 UTF-8 config.ini 中修改。保存触发文件变更通知；相同选项值不会重复应用，空文件或无效配置保留上一份有效设置。
+将同一份发布 ZIP 导入注入器，或把 `MainUICustomizer.dll` 和 `config.ini` 解压至同一个插件子目录。
 
 ## 功能
 
@@ -87,17 +83,19 @@ Value = GrpMainPage/MapInfo/BtnClock | GrpMainPage/NetworkLatency
 .\package.ps1
 ```
 
-默认 Release/x64，可用 -Configuration Debug 构建调试版本。DLL 在 bin/x64/Release，中间文件在 obj。构建仅在输出目录缺少配置时复制根目录默认配置；-SyncDefaultConfig 可明确覆盖输出默认配置。
+默认 Release/x64，可用 -Configuration Debug 构建调试版本。DLL 在 bin/x64/Release，中间文件在 obj。构建时会补齐缺失的配置并更新未经修改的默认副本，手动调整过的输出配置会保留。使用 `-SyncDefaultConfig` 可明确覆盖输出配置。
 
-打包读取根目录 config.ini，核对版本并验证 ZIP 条目内容哈希，拒绝覆盖已有同名包。发布包顶层只含 DLL 和配置；可通过 package.ps1 -OutputDirectory 指定输出目录。版本来自 src/Version.h。
+升级版本只需修改根目录 [`config.ini`](config.ini) 中 `[General]` 下的 `Version`。使用三段十进制整数，每段为 0 到 65535，不带前导零。`GameVersion` 单独表示支持的游戏版本。
+
+打包时会核对 DLL 产品版本和 ZIP 内容哈希，拒绝覆盖同名包。发布包顶层只含 `MainUICustomizer.dll` 和默认 `config.ini`。可用 `package.ps1 -OutputDirectory` 指定输出目录。
 
 ## GitHub Actions
 
-默认分支推送及 PR 会执行 Release x64 构建、UPX 压缩与成品校验，使用 `src/Version.h` 的基础版本。其他分支推送不构建，不通过 tag 推送发布。流程使用带 VS 2026 的 `windows-2025-vs2026` runner，经 `vswhere` 查找 VS 18.x MSBuild，明确使用 v145。
+默认分支推送及 PR 会执行 Release x64 构建、UPX 压缩与成品校验。其他分支推送不构建，不通过 tag 推送发布。流程使用带 VS 2026 的 `windows-2025-vs2026` runner，经 `vswhere` 查找 VS 18.x MSBuild，明确使用 v145。
 
-在 **Actions → Build and manual release → Run workflow**，用分支下拉菜单选择包含新版工作流的分支，再填写 `version`（例如 `1.2.3`）。版本使用三段不带前导零的整数，每段为 0 到 65535。选 `master` 会发布正式版 `v1.2.3`。选其他分支会公开发布 Pre-release `v1.2.3-preview.<提交哈希前12位>`，正式版保留 Latest 标记。
+在 **Actions → Build and manual release → Run workflow** 中选择要发布的分支。工作流读取所选提交的 `config.ini`。`master` 发布正式版 `v<版本号>`，其他分支发布 `v<版本号>-preview.<提交哈希前12位>`，保留正式版的 Latest 标记。
 
-构建版本写入临时版本资源和包内默认 INI 的 `General.Version`，用于 DLL 产品版本和 ZIP 文件名。预发布后缀用于 GitHub tag 和标题。DLL 文件版本采用对应的四段 Windows 格式，例如 `1.2.3.0`。仓库默认 INI 的版本值无需与头文件同步，新增配置节或配置项会原样打入 ZIP。打包不读取本机输出目录中的配置，也不操作用户已安装的配置。
+本地与 CI 构建都会在中间目录生成 DLL 版本资源。产品版本和 ZIP 文件名使用三段版本号，Windows 文件版本保留末尾的 `.0`。打包原样使用仓库根目录的 `config.ini`，保留用户安装目录及本机输出目录中的个人设置。
 
 CI 从[官方 UPX 5.0.2 Release](https://github.com/upx/upx/releases/tag/v5.0.2) 下载固定的 win64 ZIP，并核对 `policy.json` 固定的 SHA256，再执行 `--best --ultra-brute`。必须通过 UPX 完整性、解压、体积减小、x64 PE DLL、版本资源、文件名与 ZIP 根目录校验。解压后的 DLL 不要求与原 DLL 哈希相同。
 

@@ -16,11 +16,42 @@
   <ItemGroup><ClCompile Include="src\Plugin.cpp" /><ClCompile Include="src\Support.cpp" /><ClCompile Include="vendor\minhook\src\buffer.c" /><ClCompile Include="vendor\minhook\src\hook.c" /><ClCompile Include="vendor\minhook\src\trampoline.c" /><ClCompile Include="vendor\minhook\src\hde\hde64.c" /></ItemGroup>
   <ItemGroup><ClCompile Include="src\Settings.cpp" /><ClCompile Include="src\ElementPolicy.cpp" /><ClCompile Include="src\Engine.cpp" /></ItemGroup>
   <ItemGroup><ClInclude Include="src\**\*.h" /><None Include="config.ini" /></ItemGroup>
-  <PropertyGroup><VersionResourceFile Condition="'$(VersionResourceFile)'==''">$(ProjectDir)src\MainUICustomizer.rc</VersionResourceFile></PropertyGroup>
-  <ItemGroup><ResourceCompile Include="$(VersionResourceFile)" /></ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="src\MainUICustomizer.rc">
+      <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="GeneratePluginVersion" BeforeTargets="ClCompile;ResourceCompile">
+    <PropertyGroup>
+      <_ConfigText>$([System.IO.File]::ReadAllText('$(ProjectDir)config.ini'))</_ConfigText>
+      <_General>$([System.Text.RegularExpressions.Regex]::Match('$(_ConfigText)', '(?ms)^\[General\][ \t]*\r?\n.*?(?=^\[|\z)').Value)</_General>
+      <_Version>$([System.Text.RegularExpressions.Regex]::Match('$(_General)', '(?m)^Version[ \t]*=[ \t]*((?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2})[ \t]*\r?$').Groups[1].Value)</_Version>
+    </PropertyGroup>
+    <Error Condition="'$(_Version)' == '' Or $([System.Text.RegularExpressions.Regex]::Matches('$(_ConfigText)', '(?m)^\[General\][ \t]*\r?$').Count) != 1 Or $([System.Text.RegularExpressions.Regex]::Matches('$(_General)', '(?m)^Version[ \t]*=').Count) != 1"
+           Text="Expected one [General] Version = major.minor.patch in config.ini." />
+    <Error Condition="$([System.Version]::Parse('$(_Version)').Major) &gt; 65535 Or $([System.Version]::Parse('$(_Version)').Minor) &gt; 65535 Or $([System.Version]::Parse('$(_Version)').Build) &gt; 65535"
+           Text="Version components must be in 0..65535." />
+    <WriteLinesToFile File="$(IntDir)PluginVersion.g.h" Overwrite="true" WriteOnlyWhenDifferent="true"
+                      Lines="#define PLUGIN_VERSION &quot;$(_Version)&quot;;#define PLUGIN_FILE_VERSION $(_Version.Replace('.',',')),0;#define PLUGIN_FILE_VERSION_STRING &quot;$(_Version).0&quot;" />
+    <Message Text="$(TargetName) $(_Version)" Importance="High" />
+  </Target>
   <Target Name="CopyDefaultConfig" AfterTargets="Build">
-    <Copy SourceFiles="$(ProjectDir)config.ini" DestinationFiles="$(OutDir)config.ini" Condition="'$(SyncDefaultConfig)'=='true' Or !Exists('$(OutDir)config.ini')" />
-    <Message Text="Existing output config.ini preserved. Use build.ps1 -SyncDefaultConfig to replace it explicitly." Importance="High" Condition="'$(SyncDefaultConfig)'!='true' And Exists('$(OutDir)config.ini')" />
+    <!-- Refresh only copies we wrote. An edited or pre-existing INI belongs to the user. -->
+    <ReadLinesFromFile File="$(IntDir)default-config.sha256" Condition="Exists('$(IntDir)default-config.sha256')">
+      <Output TaskParameter="Lines" PropertyName="_LastDefaultHash" />
+    </ReadLinesFromFile>
+    <GetFileHash Files="$(OutDir)config.ini" Condition="Exists('$(OutDir)config.ini')">
+      <Output TaskParameter="Hash" PropertyName="_OutputConfigHash" />
+    </GetFileHash>
+    <PropertyGroup>
+      <_CopyDefault Condition="'$(SyncDefaultConfig)' == 'true' Or !Exists('$(OutDir)config.ini') Or ('$(_LastDefaultHash)' != '' And '$(_LastDefaultHash)' == '$(_OutputConfigHash)')">true</_CopyDefault>
+    </PropertyGroup>
+    <GetFileHash Files="$(ProjectDir)config.ini">
+      <Output TaskParameter="Hash" PropertyName="_DefaultConfigHash" />
+    </GetFileHash>
+    <Copy SourceFiles="$(ProjectDir)config.ini" DestinationFiles="$(OutDir)config.ini" Condition="'$(_CopyDefault)' == 'true' And '$(_DefaultConfigHash)' != '$(_OutputConfigHash)'" />
+    <WriteLinesToFile File="$(IntDir)default-config.sha256" Lines="$(_DefaultConfigHash)" Overwrite="true" WriteOnlyWhenDifferent="true" Condition="'$(_CopyDefault)' == 'true' Or '$(_DefaultConfigHash)' == '$(_OutputConfigHash)'" />
+    <Message Text="Preserved existing output config.ini. Packaging uses the project defaults." Importance="High" Condition="'$(_CopyDefault)' != 'true' And '$(_DefaultConfigHash)' != '$(_OutputConfigHash)'" />
   </Target>
 </Project>
